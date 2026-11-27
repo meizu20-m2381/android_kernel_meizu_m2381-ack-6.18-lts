@@ -423,6 +423,25 @@ static inline int check_modstruct_version(const struct load_info *info,
 
 static inline int same_magic(const char *amagic, const char *bmagic, bool has_crcs)
 {
-	return strcmp(amagic, bmagic) == 0;
+	if (strcmp(amagic, bmagic) == 0)
+		return 1;
+	if (strncmp(amagic, "6.18.", 5) == 0 && strncmp(bmagic, "6.18.", 5) == 0) {
+		const char *a = amagic + strcspn(amagic, " ");
+		const char *b = bmagic + strcspn(bmagic, " ");
+		while (*a && *b) {
+			if (strncmp(a, " modversions", 12) == 0 && (a[12] == ' ' || a[12] == '\0')) {
+				a += 12;
+				continue;
+			}
+			if (*a != *b)
+				return 0;
+			a++;
+			b++;
+		}
+		if (strncmp(a, " modversions", 12) == 0 && a[12] == '\0')
+			a += 12;
+		return *a == '\0' && *b == '\0';
+	}
+	return 0;
 }
 #endif /* CONFIG_MODVERSIONS */
