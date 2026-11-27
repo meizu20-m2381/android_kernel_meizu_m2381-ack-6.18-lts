@@ -44,6 +44,14 @@ config ZRAM_BACKEND_842
 	select 842_COMPRESS
 	select 842_DECOMPRESS
 
+config ZRAM_BACKEND_LZ4KD
+	bool "lz4kd compression support"
+	depends on ZRAM
+
+config ZRAM_BACKEND_ZSTD4K
+	bool "zstd4k compression support"
+	depends on ZRAM
+
 config ZRAM_BACKEND_FORCE_LZO
 	depends on ZRAM
 	def_bool !ZRAM_BACKEND_LZ4 && !ZRAM_BACKEND_LZ4HC && \
@@ -90,6 +98,14 @@ config ZRAM_DEF_COMP_842
 	bool "842"
 	depends on ZRAM_BACKEND_842
 
+config ZRAM_DEF_COMP_LZ4KD
+	bool "lz4kd"
+	depends on ZRAM_BACKEND_LZ4KD
+
+config ZRAM_DEF_COMP_ZSTD4K
+	bool "zstd4k"
+	depends on ZRAM_BACKEND_ZSTD4K
+
 endchoice
 
 config ZRAM_DEF_COMP
@@ -102,6 +118,8 @@ config ZRAM_DEF_COMP
 	default "zstd" if ZRAM_DEF_COMP_ZSTD
 	default "deflate" if ZRAM_DEF_COMP_DEFLATE
 	default "842" if ZRAM_DEF_COMP_842
+	default "lz4kd" if ZRAM_DEF_COMP_LZ4KD
+	default "zstd4k" if ZRAM_DEF_COMP_ZSTD4K
 	default "unset-value"
 
 config ZRAM_WRITEBACK
