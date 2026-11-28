@@ -1041,6 +1041,15 @@ endif
 ifdef CONFIG_LTO_CLANG
 ifdef CONFIG_LTO_CLANG_THIN
 CC_FLAGS_LTO	:= -flto=thin -fsplit-lto-unit
+
+ifneq ($(strip $(CLANG_MLGO_INLINER_MODEL)),)
+# Clang handles pre-link optimization and LLD runs the ThinLTO backend.
+mlgo-flags := -mllvm -enable-ml-inliner=release \
+              -mllvm -ml-inliner-model-selector=$(CLANG_MLGO_INLINER_MODEL) \
+              -mllvm -regalloc-enable-advisor=release
+KBUILD_CFLAGS += $(mlgo-flags)
+KBUILD_LDFLAGS += $(mlgo-flags)
+endif
 else
 CC_FLAGS_LTO	:= -flto
 endif

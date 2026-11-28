@@ -12,7 +12,14 @@ Self-built Android Common Kernel tracking upstream AOSP `android17-6.18-lts` for
 
 - `ASoC: soc-utils`: fix `dummy_dma_open()` component driver check for speaker playback
 - Built-in KernelSU (`drivers/kernelsu`, `CONFIG_KSU=y`)
-- `arch/arm64/configs/m2381_lts.config`: GKI-aligned config fragment with `CONFIG_RUST=y`, `CONFIG_ASHMEM=y`, `CONFIG_GENDWARFKSYMS=y`, and `CONFIG_MODULE_SIG_PROTECT=n`
+- `arch/arm64/configs/m2381_lts.config`: Clang ThinLTO, Rust ashmem, BTF/eBPF and
+  AutoFDO. `CONFIG_GENDWARFKSYMS` is intentionally dropped because it is incompatible
+  with LTO. Full symbol export (`CONFIG_TRIM_UNUSED_KSYMS=n`) with
+  `CONFIG_MODVERSIONS=n`; `kernel/module/internal.h` relaxes vermagic so any 6.18.x
+  module with matching SMP/preempt/unload/arch flags can be tried. Module signatures
+  are not enforced (`MODULE_SIG_FORCE` / `MODULE_SIG_ALL` / `MODULE_SIG_PROTECT` off).
+- Additional zram compression backends (`CONFIG_ZRAM_BACKEND_LZ4KD=y`,
+  `CONFIG_ZRAM_BACKEND_ZSTD4K=y`).
 
 ## Companion Repositories
 
@@ -21,10 +28,18 @@ Self-built Android Common Kernel tracking upstream AOSP `android17-6.18-lts` for
 
 ## Building
 
+Use Android Clang/LLD r614150. The device build uses ThinLTO, the embedded
+ARM64 MLGO model, and the bundled Google AArch64 AutoFDO profile.
+
 ```bash
 export ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu-
 make O=out gki_defconfig m2381_lts.config
-make O=out KRUSTFLAGS="-A warnings" -j$(nproc) Image modules
+make O=out -j$(nproc) Image \
+  CLANG_MLGO_INLINER_MODEL=arm64-mixed \
+  CLANG_AUTOFDO_PROFILE="$PWD/gki/aarch64/afdo/kernel.afdo" \
+  'RUSTFLAGS_ashmem.o=-A unreachable_code'
 ```
+
+Use the same build options when requesting module targets.
 
 All vendor ramdisk and runtime `.ko` modules must be compiled against the generated `out/Module.symvers` from this kernel build.
