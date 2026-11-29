@@ -11,7 +11,7 @@ Self-built Android Common Kernel tracking upstream AOSP `android17-6.18-lts` for
 ## Key Changes Over Upstream `android17-6.18-lts`
 
 - `ASoC: soc-utils`: fix `dummy_dma_open()` component driver check for speaker playback
-- Built-in KernelSU (`drivers/kernelsu`, `CONFIG_KSU=y`)
+- Built-in BakaSU (ReSukiSU fork) (`drivers/kernelsu`, `CONFIG_KSU=y`)
 - `arch/arm64/configs/m2381_lts.config`: Clang ThinLTO, Rust ashmem, BTF/eBPF and
   AutoFDO. `CONFIG_GENDWARFKSYMS` is intentionally dropped because it is incompatible
   with LTO. Full symbol export (`CONFIG_TRIM_UNUSED_KSYMS=n`) with
