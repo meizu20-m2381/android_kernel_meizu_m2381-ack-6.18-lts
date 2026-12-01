@@ -1,0 +1,5 @@
+# Upstream BakaSU snapshot vendored under BakaSU/.
+KSU_UPSTREAM_COMMIT := 44011d7bfb16c2a1fce585c4614128b8f10e780b
+KSU_UPSTREAM_COMMIT_COUNT := 4593
+KSU_BRANCH_NAME := main
+KSU_TAG_NAME := v4.2.0-rc3
