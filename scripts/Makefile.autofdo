@@ -10,6 +10,12 @@ ifndef CONFIG_DEBUG_INFO
   RUSTFLAGS_AUTOFDO_CLANG += -Cdebuginfo=line-tables-only
 endif
 
+ifndef CLANG_AUTOFDO_PROFILE
+  ifneq ($(wildcard $(srctree)/gki/aarch64/afdo/m2381-kernel.afdo),)
+    CLANG_AUTOFDO_PROFILE := $(srctree)/gki/aarch64/afdo/m2381-kernel.afdo
+  endif
+endif
+
 ifdef CLANG_AUTOFDO_PROFILE
   CFLAGS_AUTOFDO_CLANG += -fprofile-sample-use=$(CLANG_AUTOFDO_PROFILE) -ffunction-sections
   CFLAGS_AUTOFDO_CLANG += -fsplit-machine-functions
