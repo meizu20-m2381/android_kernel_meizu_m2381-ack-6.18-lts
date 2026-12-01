@@ -31,4 +31,6 @@
 #define INT64_MAX	((s64)0x7fffffffffffffffLL)
 #endif
 
+#include "zstd4k_rename.h"
+
 #endif /* ZSTD4K_PORT_H */
