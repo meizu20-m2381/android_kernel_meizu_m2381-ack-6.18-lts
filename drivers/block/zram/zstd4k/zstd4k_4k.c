@@ -115,6 +115,13 @@ struct ZSTD4K_DCtx_s {
     U32 wksp[HUF_DECOMPRESS_WORKSPACE_SIZE_U32];
 };
 
+static void ZSTD4K_clearMatchTables(ZSTD4K_CCtx *cctx)
+{
+    ZSTD_memset(cctx->hashLong, 0, (1U << cctx->hashLog) * sizeof(U16));
+    if (cctx->strategy == ZSTD_dfast)
+        ZSTD_memset(cctx->hashSmall, 0, (1U << cctx->chainLog) * sizeof(U16));
+}
+
 size_t ZSTD4K_sizeof_CCtx(void) { return sizeof(ZSTD4K_CCtx); }
 size_t ZSTD4K_sizeof_DCtx(void) { return sizeof(ZSTD4K_DCtx); }
 
@@ -134,7 +141,9 @@ ZSTD4K_CCtx *ZSTD4K_initStaticCCtx(void *workspace, size_t workspaceSize,
     if (chainLog > ZSTD4K_HASH_MAXLOG) chainLog = ZSTD4K_HASH_MAXLOG;
     cctx->hashLog = hashLog;
     cctx->chainLog = chainLog;
-    cctx->genTag = 0; /* forces clean zero on first page */
+    /* Callers can supply an uninitialized workspace. */
+    ZSTD4K_clearMatchTables(cctx);
+    cctx->genTag = 0;
 
     /* Prebuild 4 KiB-trained default FSE CTables once */
     if (FSE_isError(FSE_buildCTable_wksp(cctx->defLL, LL_defaultNorm4K, ZSTD4K_MAX_LL,
@@ -178,32 +187,34 @@ ZSTD4K_DCtx *ZSTD4K_initStaticDCtx(void *workspace, size_t workspaceSize)
  * 4 KiB-only Matchfinders (doubleFast and fast)
  * ============================================================================ */
 
-/* Branchless pointer select: returns candidate if delta < 4096, else backup.
- * Inline asm prevents Clang from folding it back into an unpredictable branch. */
+/* The XOR with the current tag leaves old entries >= PAGE_SIZE.
+ * Since currPos is within the page, delta < currPos also excludes
+ * same-position and forward matches. Select a readable backup otherwise.
+ */
 FORCE_INLINE_TEMPLATE const BYTE *
-selectAddr4K(U32 delta, const BYTE *candidate, const BYTE *backup)
+selectAddr4K(U32 delta, U32 currPos, const BYTE *candidate, const BYTE *backup)
 {
 #if defined(__GNUC__) && defined(__x86_64__)
     __asm__ (
-        "cmp $4096, %1\n"
-        "cmovae %2, %0\n"
+        "cmp %2, %1\n"
+        "cmovae %3, %0\n"
         : "+r"(candidate)
-        : "r"(delta), "r"(backup)
+        : "r"(delta), "r"(currPos), "r"(backup)
         : "cc"
     );
     return candidate;
 #elif defined(__GNUC__) && defined(__aarch64__)
     const BYTE *res;
     __asm__ (
-        "cmp %w1, #4096\n"
-        "csel %0, %2, %3, lo\n"
+        "cmp %w1, %w2\n"
+        "csel %0, %3, %4, lo\n"
         : "=r"(res)
-        : "r"(delta), "r"(candidate), "r"(backup)
+        : "r"(delta), "r"(currPos), "r"(candidate), "r"(backup)
         : "cc"
     );
     return res;
 #else
-    return delta < ZSTD4K_PAGE_SIZE ? candidate : backup;
+    return delta < currPos ? candidate : backup;
 #endif
 }
 
@@ -316,8 +327,8 @@ compressBlock_doubleFast4K_generic(ZSTD4K_CCtx *cctx, const BYTE *const src,
             hashLong[hl0] = taggedCurr;
             hashSmall[hs0] = taggedCurr;
 
-            /* Direct repcode check (offset_1 <= curr+1 is guaranteed invariant!) */
-            if (UNLIKELY(MEM_read32(ip + 1 - offset_1) == MEM_read32(ip + 1))) {
+            if (offset_1 > 0 && offset_1 <= curr + 1 &&
+                UNLIKELY(MEM_read32(ip + 1 - offset_1) == MEM_read32(ip + 1))) {
                 mLength = ZSTD_count(ip + 5, ip + 1 - offset_1 + 4, iend) + 4;
                 ip++;
                 storeSeq4K_fast(cctx, &nbSeq, &litP, (U32)(ip - anchor), anchor, iend,
@@ -330,8 +341,8 @@ compressBlock_doubleFast4K_generic(ZSTD4K_CCtx *cctx, const BYTE *const src,
             /* Branchless long match check: UNLIKELY forces MEM_read64 compare FIRST! */
             {
                 U32 const deltaL = (U32)entryL0 ^ (U32)tag;
-                const BYTE *const matchL = istart + deltaL;
-                const BYTE *const matchLSafe = selectAddr4K(deltaL, matchL, dummy);
+                const BYTE *const matchL = istart + (deltaL & (ZSTD4K_PAGE_SIZE - 1));
+                const BYTE *const matchLSafe = selectAddr4K(deltaL, curr, matchL, dummy);
                 if (UNLIKELY(MEM_read64(matchLSafe) == MEM_read64(ip)) && LIKELY(matchLSafe == matchL)) {
                     const BYTE *m = matchL;
                     mLength = ZSTD_count(ip + 8, m + 8, iend) + 8;
@@ -350,13 +361,13 @@ compressBlock_doubleFast4K_generic(ZSTD4K_CCtx *cctx, const BYTE *const src,
             /* Branchless short match check: UNLIKELY forces MEM_read32 compare FIRST! */
             {
                 U32 const deltaS = (U32)entryS0 ^ (U32)tag;
-                const BYTE *const matchS = istart + deltaS;
-                const BYTE *const matchSSafe = selectAddr4K(deltaS, matchS, dummy);
+                const BYTE *const matchS = istart + (deltaS & (ZSTD4K_PAGE_SIZE - 1));
+                const BYTE *const matchSSafe = selectAddr4K(deltaS, curr, matchS, dummy);
                 if (UNLIKELY(MEM_read32(matchSSafe) == MEM_read32(ip)) && LIKELY(matchSSafe == matchS)) {
                     /* Look one byte ahead for a better long match */
                     U32 const deltaL3 = (U32)entryL1 ^ (U32)tag;
-                    const BYTE *const matchL3 = istart + deltaL3;
-                    const BYTE *const matchL3Safe = selectAddr4K(deltaL3, matchL3, dummy);
+                    const BYTE *const matchL3 = istart + (deltaL3 & (ZSTD4K_PAGE_SIZE - 1));
+                    const BYTE *const matchL3Safe = selectAddr4K(deltaL3, curr + 1, matchL3, dummy);
                     if (step == 1)
                         hashLong[hl1] = (U16)(tag | (curr + 1));
                     if (step == 1 && UNLIKELY(MEM_read64(matchL3Safe) == MEM_read64(ip + 1)) && LIKELY(matchL3Safe == matchL3)) {
@@ -492,7 +503,8 @@ compressBlock_fast4K(ZSTD4K_CCtx *cctx, const BYTE *const src,
         U16 const entry = hashTable[h];
         hashTable[h] = (U16)(tag | curr);
 
-        if (UNLIKELY(MEM_read32(ip + 1 - offset_1) == MEM_read32(ip + 1))) {
+        if (offset_1 > 0 && offset_1 <= curr + 1 &&
+            UNLIKELY(MEM_read32(ip + 1 - offset_1) == MEM_read32(ip + 1))) {
             mLength = ZSTD_count(ip + 5, ip + 1 - offset_1 + 4, iend) + 4;
             ip++;
             storeSeq4K_fast(cctx, &nbSeq, &litP, (U32)(ip - anchor), anchor, iend,
@@ -502,8 +514,8 @@ compressBlock_fast4K(ZSTD4K_CCtx *cctx, const BYTE *const src,
 
         {
             U32 const delta = (U32)entry ^ (U32)tag;
-            const BYTE *const match = istart + delta;
-            const BYTE *const matchSafe = selectAddr4K(delta, match, dummy);
+            const BYTE *const match = istart + (delta & (ZSTD4K_PAGE_SIZE - 1));
+            const BYTE *const matchSafe = selectAddr4K(delta, curr, match, dummy);
             if (UNLIKELY(MEM_read32(matchSafe) == MEM_read32(ip)) && LIKELY(matchSafe == match)) {
                 const BYTE *m = match;
                 U32 offset;
@@ -861,9 +873,7 @@ size_t ZSTD4K_compressPage(ZSTD4K_CCtx *cctx, void *dst, size_t dstCapacity,
 
     cctx->genTag = (U16)(cctx->genTag + ZSTD4K_GEN_STEP);
     if (UNLIKELY(cctx->genTag == 0)) {
-        ZSTD_memset(cctx->hashLong, 0, (1U << cctx->hashLog) * sizeof(U16));
-        if (cctx->strategy == ZSTD_dfast)
-            ZSTD_memset(cctx->hashSmall, 0, (1U << cctx->chainLog) * sizeof(U16));
+        ZSTD4K_clearMatchTables(cctx);
         cctx->genTag = ZSTD4K_GEN_STEP;
     }
 
@@ -1200,7 +1210,7 @@ size_t ZSTD4K_decompressPage(ZSTD4K_DCtx *dctx, void *dst,
                                const void *src, size_t srcSize)
 {
     const BYTE *ip = (const BYTE *)src;
-    const BYTE *const iend = ip + srcSize;
+    const BYTE *iend;
     BYTE *const ostart = (BYTE *)dst;
     BYTE *const oend = ostart + ZSTD4K_PAGE_SIZE;
     BYTE *const olimit = oend - 16;
@@ -1212,6 +1222,7 @@ size_t ZSTD4K_decompressPage(ZSTD4K_DCtx *dctx, void *dst,
 
     if (UNLIKELY(srcSize < 2 || srcSize >= ZSTD4K_PAGE_SIZE))
         return ERROR(srcSize_wrong);
+    iend = ip + srcSize;
 
     {
         size_t const litCSize = decodeLiterals4K(dctx, ip, srcSize, &litPtr, &litSize);
@@ -1221,13 +1232,10 @@ size_t ZSTD4K_decompressPage(ZSTD4K_DCtx *dctx, void *dst,
     litEnd = litPtr + litSize;
     /* dctx->litBuf has WILDCOPY_OVERLENGTH slack; raw literals in src are safe
      * for 16-byte wildcopy whenever at least 16 bytes remain in src after litEnd. */
-    {
-        int const litWildSafe = (litPtr == dctx->litBuf) || (litEnd + 16 <= iend);
-        if (UNLIKELY(!litWildSafe && litSize > 0)) {
-            ZSTD_memcpy(dctx->litBuf, litPtr, litSize);
-            litPtr = dctx->litBuf;
-            litEnd = litPtr + litSize;
-        }
+    if (litSize && litPtr != dctx->litBuf && (size_t)(iend - litEnd) < 16) {
+        ZSTD_memcpy(dctx->litBuf, litPtr, litSize);
+        litPtr = dctx->litBuf;
+        litEnd = litPtr + litSize;
     }
 
     if (UNLIKELY(ip >= iend))
@@ -1237,6 +1245,8 @@ size_t ZSTD4K_decompressPage(ZSTD4K_DCtx *dctx, void *dst,
         if (UNLIKELY(nbSeq == 255 || ip >= iend))
             return ERROR(corruption_detected);
         nbSeq = ((nbSeq - 128U) << 8) + *ip++;
+        if (UNLIKELY(nbSeq > ZSTD4K_PAGE_SIZE / MINMATCH))
+            return ERROR(corruption_detected);
     }
 
     if (nbSeq == 0) {
@@ -1292,11 +1302,16 @@ size_t ZSTD4K_decompressPage(ZSTD4K_DCtx *dctx, void *dst,
                 const ZSTD_seqSymbol *const tLL = dtLL + 1;
                 const ZSTD_seqSymbol *const tOF = dtOF + 1;
                 const ZSTD_seqSymbol *const tML = dtML + 1;
+                U32 const llLog = ((const ZSTD_seqSymbol_header *)dtLL)->tableLog;
+                U32 const ofLog = ((const ZSTD_seqSymbol_header *)dtOF)->tableLog;
+                U32 const mlLog = ((const ZSTD_seqSymbol_header *)dtML)->tableLog;
                 size_t sLL, sOF, sML;
 
-                sLL = BIT_readBits(&DStream, ((const ZSTD_seqSymbol_header *)dtLL)->tableLog);
-                sOF = BIT_readBits(&DStream, ((const ZSTD_seqSymbol_header *)dtOF)->tableLog);
-                sML = BIT_readBits(&DStream, ((const ZSTD_seqSymbol_header *)dtML)->tableLog);
+                if (UNLIKELY(DStream.bitsConsumed + llLog + ofLog + mlLog > 64))
+                    return ERROR(corruption_detected);
+                sLL = BIT_readBits(&DStream, llLog);
+                sOF = BIT_readBits(&DStream, ofLog);
+                sML = BIT_readBits(&DStream, mlLog);
                 BIT_reloadDStream(&DStream);
 
                 for (; nbSeq; nbSeq--) {
@@ -1306,8 +1321,10 @@ size_t ZSTD4K_decompressPage(ZSTD4K_DCtx *dctx, void *dst,
                     U32 const ofAdd = ofS.nbAdditionalBits;
                     U32 const mlAdd = mlS.nbAdditionalBits;
                     U32 const llAdd = llS.nbAdditionalBits;
-                    U32 consumed = DStream.bitsConsumed;
-                    U64 bits = DStream.bitContainer << consumed;
+                    U32 const consumed = DStream.bitsConsumed;
+                    U32 const extraBits = ofAdd + mlAdd + llAdd;
+                    /* The last sequence can start at end-of-stream with no extra bits. */
+                    U64 bits = DStream.bitContainer << (consumed & 63);
 
                     U32 offset = ofS.baseValue + (U32)((bits >> 1) >> (63 - ofAdd));
                     bits <<= ofAdd;
@@ -1315,7 +1332,7 @@ size_t ZSTD4K_decompressPage(ZSTD4K_DCtx *dctx, void *dst,
                     bits <<= mlAdd;
                     U32 ll = llS.baseValue + (U32)((bits >> 1) >> (63 - llAdd));
                     bits <<= llAdd;
-                    consumed += ofAdd + mlAdd + llAdd;
+                    DStream.bitsConsumed = consumed + extraBits;
 
                     if (ofAdd <= 1) {
                         U32 const offCode = offset + (ll == 0);
@@ -1347,6 +1364,10 @@ size_t ZSTD4K_decompressPage(ZSTD4K_DCtx *dctx, void *dst,
                         U32 const llNb = llS.nbBits;
                         U32 const mlNb = mlS.nbBits;
                         U32 const ofNb = ofS.nbBits;
+                        U32 const total = consumed + extraBits + llNb + mlNb + ofNb;
+
+                        if (UNLIKELY(total > 64))
+                            return ERROR(corruption_detected);
 #if ZSTD4K_STATIC_FSE
                         /* 4K static tables guarantee nbBits >= 1: single shift! */
                         sLL = llS.nextState + (size_t)(bits >> (64 - llNb));
@@ -1361,77 +1382,61 @@ size_t ZSTD4K_decompressPage(ZSTD4K_DCtx *dctx, void *dst,
                         bits <<= mlNb;
                         sOF = ofS.nextState + (size_t)((bits >> 1) >> (63 - ofNb));
 #endif
-                        consumed += llNb + mlNb + ofNb;
-                        DStream.bitsConsumed = consumed;
-                        if (LIKELY(DStream.ptr >= DStream.limitPtr)) {
-                            DStream.ptr -= consumed >> 3;
-                            DStream.bitsConsumed = consumed & 7;
-                            DStream.bitContainer = MEM_readLEST(DStream.ptr);
-                        } else {
-                            BIT_reloadDStream(&DStream);
-                        }
-                    } else {
-                        DStream.bitsConsumed = consumed;
+                        DStream.bitsConsumed = total;
+                        BIT_reloadDStream(&DStream);
+                    } else if (UNLIKELY(DStream.bitsConsumed > 64)) {
+                        return ERROR(corruption_detected);
                     }
 
                     {
-                        BYTE *const oLitEnd = op + ll;
-                        BYTE *const oMatchEnd = oLitEnd + ml;
+                        BYTE *oLitEnd, *oMatchEnd;
+                        const BYTE *match;
 
-                        if (UNLIKELY(oMatchEnd > oend || litPtr + ll > litEnd))
+                        if (UNLIKELY(ll + ml > (size_t)(oend - op) ||
+                                     ll > (size_t)(litEnd - litPtr) ||
+                                     !offset || offset > (size_t)(op - ostart) + ll))
                             return ERROR(corruption_detected);
 
+                        oLitEnd = op + ll;
+                        oMatchEnd = oLitEnd + ml;
+                        match = oLitEnd - offset;
                         if (LIKELY(oMatchEnd <= olimit)) {
-                            copy16_4k(op, litPtr);
-                            if (UNLIKELY(ll > 16))
-                                wildcopy16_4k(op + 16, litPtr + 16, (ptrdiff_t)ll - 16);
-                            op = oLitEnd;
-                            litPtr += ll;
-
-                            if (UNLIKELY(offset > (U32)(op - ostart)))
-                                return ERROR(corruption_detected);
-
-                            {
-                                const BYTE *match = op - offset;
-                                if (LIKELY(offset >= 8)) {
-                                    copy8_4k(op, match);
-                                    if (ml > 8) {
-                                        if (offset >= 16) {
-                                            copy16_4k(op + 8, match + 8);
-                                            if (UNLIKELY(ml > 24))
-                                                wildcopy16_4k(op + 24, match + 24, (ptrdiff_t)ml - 24);
-                                        } else {
-                                            wildcopy8_4k(op + 8, match + 8, (ptrdiff_t)ml - 8);
-                                        }
+                            if (ll) {
+                                copy16_4k(op, litPtr);
+                                if (UNLIKELY(ll > 16))
+                                    wildcopy16_4k(op + 16, litPtr + 16, (ptrdiff_t)ll - 16);
+                            }
+                            if (LIKELY(offset >= 8)) {
+                                copy8_4k(oLitEnd, match);
+                                if (ml > 8) {
+                                    if (offset >= 16) {
+                                        copy16_4k(oLitEnd + 8, match + 8);
+                                        if (UNLIKELY(ml > 24))
+                                            wildcopy16_4k(oLitEnd + 24, match + 24, (ptrdiff_t)ml - 24);
+                                    } else {
+                                        wildcopy8_4k(oLitEnd + 8, match + 8, (ptrdiff_t)ml - 8);
                                     }
-                                } else if (offset == 1) {
-                                    ZSTD_memset(op, *match, ml);
-                                } else {
-                                    BYTE *p = op;
-                                    while (p < oMatchEnd)
-                                        *p++ = *match++;
                                 }
-                                op = oMatchEnd;
+                            } else if (offset == 1) {
+                                ZSTD_memset(oLitEnd, *match, ml);
+                            } else {
+                                BYTE *p = oLitEnd;
+                                while (p < oMatchEnd)
+                                    *p++ = *match++;
                             }
                         } else {
                             /* Safe tail near end of 4 KiB page */
                             ZSTD_memcpy(op, litPtr, ll);
-                            op = oLitEnd;
-                            litPtr += ll;
-                            if (UNLIKELY(offset > (U32)(op - ostart)))
-                                return ERROR(corruption_detected);
-                            {
-                                const BYTE *match = op - offset;
-                                if (offset >= ml) {
-                                    ZSTD_memcpy(op, match, ml);
-                                } else {
-                                    BYTE *p = op;
-                                    while (p < oMatchEnd)
-                                        *p++ = *match++;
-                                }
-                                op = oMatchEnd;
+                            if (offset >= ml) {
+                                ZSTD_memcpy(oLitEnd, match, ml);
+                            } else {
+                                BYTE *p = oLitEnd;
+                                while (p < oMatchEnd)
+                                    *p++ = *match++;
                             }
                         }
+                        op = oMatchEnd;
+                        litPtr += ll;
                     }
                 }
             }
@@ -1443,7 +1448,7 @@ size_t ZSTD4K_decompressPage(ZSTD4K_DCtx *dctx, void *dst,
 
     {
         size_t const lastLL = (size_t)(litEnd - litPtr);
-        if (UNLIKELY(op + lastLL != oend))
+        if (UNLIKELY(lastLL != (size_t)(oend - op)))
             return ERROR(corruption_detected);
         ZSTD_memcpy(op, litPtr, lastLL);
     }
