@@ -39,6 +39,11 @@
  * Allocation goes through the failing stubs below; upstream handles
  * NULL by returning 0.
  */
+/* EROFS in-place decompression reserves margin for 32-byte wildcopy (+36),
+ * not upstream 1.11.1 64-byte LZ4_wildCopy64 (which overwrites up to 64 B
+ * past dstEnd and corrupts unread in-place EROFS input on aarch64). */
+#define LZ4_WILDCOPY64 0
+
 #define LZ4_USER_MEMORY_FUNCTIONS
 #define LZ4_HEAPMODE 1
 #define LZ4HC_HEAPMODE 1
