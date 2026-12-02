@@ -6,11 +6,10 @@
 #include <linux/vmalloc.h>
 
 #define ZSTD_STATIC_LINKING_ONLY
-#include "zstd4k/zstd.h"
+#include "zstd4k/zstd4k_page.h"
 #include "zstd4k/zstd_errors.h"
 #include "backend_zstd4k.h"
 
-#define ZSTD4K_BLOCK_MAX	4096u
 #define ZSTD4K_LEVEL		1
 
 static int zstd4k_strategy = 2;	/* ZSTD_dfast */
@@ -94,16 +93,6 @@ static int zstd4k_create(struct zcomp_params *params, struct zcomp_ctx *ctx)
 		z = ZSTD_CCtx_setParameter(c, ZSTD_c_hashLog, zstd4k_hashlog);
 	if (!ZSTD_isError(z))
 		z = ZSTD_CCtx_setParameter(c, ZSTD_c_chainLog, zstd4k_chainlog);
-	if (!ZSTD_isError(z))
-		z = ZSTD_CCtx_setParameter(c, ZSTD_c_format, ZSTD_f_zstd1_magicless);
-	if (!ZSTD_isError(z))
-		z = ZSTD_CCtx_setParameter(c, ZSTD_c_checksumFlag, 0);
-	if (!ZSTD_isError(z))
-		z = ZSTD_CCtx_setParameter(c, ZSTD_c_contentSizeFlag, 0);
-	if (!ZSTD_isError(z))
-		z = ZSTD_CCtx_setParameter(c, ZSTD_c_dictIDFlag, 0);
-	if (!ZSTD_isError(z))
-		z = ZSTD_DCtx_setParameter(d, ZSTD_d_format, ZSTD_f_zstd1_magicless);
 	if (ZSTD_isError(z)) {
 		ZSTD_freeCCtx(c);
 		ZSTD_freeDCtx(d);
@@ -122,20 +111,15 @@ static int zstd4k_compress(struct zcomp_params *params, struct zcomp_ctx *ctx,
 	struct zstd4k_ctx *zctx = ctx->context;
 	size_t r;
 
-	if (unlikely(!req->src_len || req->src_len > ZSTD4K_BLOCK_MAX))
+	if (unlikely(req->src_len != ZSTD4K_PAGE_SIZE))
 		return -EINVAL;
-	ZSTD_CCtx_reset(zctx->cctx, ZSTD_reset_session_only);
-	r = ZSTD_compress2(zctx->cctx, req->dst, req->dst_len, req->src, req->src_len);
+	r = ZSTD4K_compressPage(zctx->cctx, req->dst, req->dst_len, req->src);
 	if (unlikely(ZSTD_isError(r))) {
 		if (ZSTD_getErrorCode(r) == ZSTD_error_dstSize_tooSmall) {
 			req->dst_len = req->src_len;
 			return 0;
 		}
 		return -EINVAL;
-	}
-	if (unlikely(r >= req->src_len)) {
-		req->dst_len = req->src_len;
-		return 0;
 	}
 	req->dst_len = r;
 	return 0;
@@ -147,10 +131,10 @@ static int zstd4k_decompress(struct zcomp_params *params, struct zcomp_ctx *ctx,
 	struct zstd4k_ctx *zctx = ctx->context;
 	size_t r;
 
-	if (unlikely(!req->src_len || !req->dst_len))
+	if (unlikely(req->dst_len != ZSTD4K_PAGE_SIZE))
 		return -EINVAL;
-	r = ZSTD_decompressDCtx(zctx->dctx, req->dst, req->dst_len, req->src, req->src_len);
-	if (unlikely(ZSTD_isError(r)) || r != req->dst_len)
+	r = ZSTD4K_decompressPage(zctx->dctx, req->dst, req->src, req->src_len);
+	if (unlikely(ZSTD_isError(r)))
 		return -EINVAL;
 	return 0;
 }

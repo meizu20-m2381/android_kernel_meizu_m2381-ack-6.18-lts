@@ -177,7 +177,7 @@ ZSTD_match4Found_branch(const BYTE* currentPtr, const BYTE* matchAddress, U32 ma
  * like a CPU, we have to dump the pipeline when we find a match (i.e., take a
  * branch).
  *
- * When this happens, we throw away our zcur state, and do the following prep
+ * When this happens, we throw away our current state, and do the following prep
  * to re-enter the loop:
  *
  * Pos | Time -->
@@ -404,7 +404,7 @@ _match: /* Requires: ip0, match0, offcode */
     if (ip0 <= ilimit) {
         /* Fill Table */
         assert(base+current0+2 > istart);  /* check base overflow */
-        hashTable[ZSTD_hashPtr(base+current0+2, hlog, mls)] = current0+2;  /* here because zcur+2 could be > iend-8 */
+        hashTable[ZSTD_hashPtr(base+current0+2, hlog, mls)] = current0+2;  /* here because current+2 could be > iend-8 */
         hashTable[ZSTD_hashPtr(ip0-2, hlog, mls)] = (U32)(ip0-2-base);
 
         if (rep_offset2 > 0) { /* rep_offset2==0 means rep_offset2 is invalidated */
@@ -532,8 +532,8 @@ size_t ZSTD_compressBlock_fast_dictMatchState_generic(
     /* init */
     DEBUGLOG(5, "ZSTD_compressBlock_fast_dictMatchState_generic");
     ip0 += (dictAndPrefixLength == 0);
-    /* dictMatchState repCode checks don't currently handle repCode == 0
-     * disabling. */
+    /* Dictionary repcodes are validated when the CDict is attached.
+     * dictMatchState repCode checks don't handle repCode == 0 disabling. */
     assert(offset_1 <= dictAndPrefixLength);
     assert(offset_2 <= dictAndPrefixLength);
 
@@ -936,7 +936,7 @@ _match: /* Requires: ip0, match0, offcode, matchEnd */
     if (ip0 <= ilimit) {
         /* Fill Table */
         assert(base+current0+2 > istart);  /* check base overflow */
-        hashTable[ZSTD_hashPtr(base+current0+2, hlog, mls)] = current0+2;  /* here because zcur+2 could be > iend-8 */
+        hashTable[ZSTD_hashPtr(base+current0+2, hlog, mls)] = current0+2;  /* here because current+2 could be > iend-8 */
         hashTable[ZSTD_hashPtr(ip0-2, hlog, mls)] = (U32)(ip0-2-base);
 
         while (ip0 <= ilimit) {

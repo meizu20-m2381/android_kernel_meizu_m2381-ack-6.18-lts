@@ -16,12 +16,15 @@ CFLAGS_backend_lz4kd.o		+= $(LZ4KD_CFLAGS)
 CFLAGS_lz4kd/lz4kd_encode.o	+= $(LZ4KD_CFLAGS)
 CFLAGS_lz4kd/lz4kd_decode.o	+= $(LZ4KD_CFLAGS)
 
-ZSTD4K_CFLAGS := -O3 -std=gnu11 -I$(src)/zstd4k -include $(src)/zstd4k/zstd4k_port.h -DZSTD_TRACE=0 -Wno-macro-redefined -Wno-undef -Wno-missing-prototypes -Wno-unused-function -Wno-error=array-bounds -Wframe-larger-than=8192
+ZSTD4K_CFLAGS := -O3 -std=gnu11 -I$(src)/zstd4k -include $(src)/zstd4k/zstd4k_port.h -DZSTD_TRACE=0 -DZSTD_DECODER_INTERNAL_BUFFER=4096 \
+	-DZSTD_EXCLUDE_GREEDY_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_LAZY_BLOCK_COMPRESSOR \
+	-DZSTD_EXCLUDE_LAZY2_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_BTLAZY2_BLOCK_COMPRESSOR \
+	-DZSTD_EXCLUDE_BTOPT_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_BTULTRA_BLOCK_COMPRESSOR -Wno-macro-redefined -Wno-undef -Wno-missing-prototypes -Wno-unused-function -Wno-error=array-bounds -Wframe-larger-than=8192
 zram-$(CONFIG_ZRAM_BACKEND_ZSTD4K)	+= backend_zstd4k.o \
 	zstd4k/debug.o zstd4k/entropy_common.o zstd4k/error_private.o \
 	zstd4k/xxhash.o zstd4k/zstd_common.o zstd4k/fse_compress.o \
 	zstd4k/fse_decompress.o zstd4k/hist.o zstd4k/huf_compress.o \
-	zstd4k/huf_decompress.o zstd4k/zstd_compress.o zstd4k/zstd4k_stub.o \
+	zstd4k/huf_decompress.o zstd4k/zstd_compress.o \
 	zstd4k/zstd_compress_literals.o zstd4k/zstd_compress_sequences.o \
 	zstd4k/zstd_compress_superblock.o zstd4k/zstd_double_fast.o \
 	zstd4k/zstd_fast.o zstd4k/zstd_ldm.o zstd4k/zstd_preSplit.o \
@@ -38,7 +41,6 @@ CFLAGS_zstd4k/hist.o				+= $(ZSTD4K_CFLAGS)
 CFLAGS_zstd4k/huf_compress.o			+= $(ZSTD4K_CFLAGS)
 CFLAGS_zstd4k/huf_decompress.o			+= $(ZSTD4K_CFLAGS)
 CFLAGS_zstd4k/zstd_compress.o			+= $(ZSTD4K_CFLAGS)
-CFLAGS_zstd4k/zstd4k_stub.o			+= $(ZSTD4K_CFLAGS)
 CFLAGS_zstd4k/zstd_compress_literals.o		+= $(ZSTD4K_CFLAGS)
 CFLAGS_zstd4k/zstd_compress_sequences.o		+= $(ZSTD4K_CFLAGS)
 CFLAGS_zstd4k/zstd_compress_superblock.o	+= $(ZSTD4K_CFLAGS)

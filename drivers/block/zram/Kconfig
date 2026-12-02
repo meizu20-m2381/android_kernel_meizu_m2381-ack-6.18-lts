@@ -50,7 +50,7 @@ config ZRAM_BACKEND_LZ4KD
 
 config ZRAM_BACKEND_ZSTD4K
 	bool "zstd4k compression support"
-	depends on ZRAM
+	depends on ZRAM && PAGE_SIZE_4KB
 
 config ZRAM_BACKEND_FORCE_LZO
 	depends on ZRAM

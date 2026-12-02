@@ -131,7 +131,7 @@ size_t ZSTD_compressBlock_doubleFast_noDict_generic(
     const size_t kStepIncr = 1 << kSearchStrength;
     /* the position at which to increment the step size if no match is found */
     const BYTE* nextStep;
-    size_t step; /* the zcur step size */
+    size_t step; /* the current step size */
 
     size_t hl0; /* the long hash at ip */
     size_t hl1; /* the long hash at ip1 */
@@ -144,7 +144,7 @@ size_t ZSTD_compressBlock_doubleFast_noDict_generic(
     const BYTE* matchl1; /* the long match for ip1 */
     const BYTE* matchs0_safe; /* matchs0 or safe address */
 
-    const BYTE* ip = istart; /* the zcur position */
+    const BYTE* ip = istart; /* the current position */
     const BYTE* ip1; /* the next position */
     /* Array of ~random data, should have low probability of matching data
      * we load from here instead of from tables, if matchl0/matchl1 are
@@ -375,8 +375,8 @@ size_t ZSTD_compressBlock_doubleFast_dictMatchState_generic(
     /* init */
     ip += (dictAndPrefixLength == 0);
 
-    /* dictMatchState repCode checks don't currently handle repCode == 0
-     * disabling. */
+    /* Dictionary repcodes are validated when the CDict is attached.
+     * dictMatchState repCode checks don't handle repCode == 0 disabling. */
     assert(offset_1 <= dictAndPrefixLength);
     assert(offset_2 <= dictAndPrefixLength);
 

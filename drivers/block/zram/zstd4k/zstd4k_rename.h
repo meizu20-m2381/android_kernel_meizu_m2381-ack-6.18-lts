@@ -3,6 +3,7 @@
 #ifndef ZSTD4K_RENAME_H
 #define ZSTD4K_RENAME_H
 
+
 #define ERR_getErrorString zstd4k_ERR_getErrorString
 #define FSE_NCountWriteBound zstd4k_FSE_NCountWriteBound
 #define FSE_buildCTable_rle zstd4k_FSE_buildCTable_rle
@@ -21,6 +22,8 @@
 #define FSE_versionNumber zstd4k_FSE_versionNumber
 #define FSE_writeNCount zstd4k_FSE_writeNCount
 #define HIST_add zstd4k_HIST_add
+#define HIST_count zstd4k_HIST_count
+#define HIST_countFast zstd4k_HIST_countFast
 #define HIST_countFast_wksp zstd4k_HIST_countFast_wksp
 #define HIST_count_simple zstd4k_HIST_count_simple
 #define HIST_count_wksp zstd4k_HIST_count_wksp
@@ -152,6 +155,7 @@
 #define ZSTD_createDCtx_advanced zstd4k_ZSTD_createDCtx_advanced
 #define ZSTD_createDDict zstd4k_ZSTD_createDDict
 #define ZSTD_createDDict_advanced zstd4k_ZSTD_createDDict_advanced
+#define ZSTD_createDDict_advanced_internal zstd4k_ZSTD_createDDict_advanced_internal
 #define ZSTD_createDDict_byReference zstd4k_ZSTD_createDDict_byReference
 #define ZSTD_createDStream zstd4k_ZSTD_createDStream
 #define ZSTD_createDStream_advanced zstd4k_ZSTD_createDStream_advanced
@@ -178,6 +182,7 @@
 #define ZSTD_decompressionMargin zstd4k_ZSTD_decompressionMargin
 #define ZSTD_dedicatedDictSearch_lazy_loadDictionary zstd4k_ZSTD_dedicatedDictSearch_lazy_loadDictionary
 #define ZSTD_defaultCLevel zstd4k_ZSTD_defaultCLevel
+#define ZSTD_deriveSeqStoreChunk zstd4k_ZSTD_deriveSeqStoreChunk
 #define ZSTD_encodeSequences zstd4k_ZSTD_encodeSequences
 #define ZSTD_endStream zstd4k_ZSTD_endStream
 #define ZSTD_estimateCCtxSize zstd4k_ZSTD_estimateCCtxSize
@@ -246,12 +251,15 @@
 #define ZSTD_insertAndFindFirstIndex zstd4k_ZSTD_insertAndFindFirstIndex
 #define ZSTD_insertBlock zstd4k_ZSTD_insertBlock
 #define ZSTD_invalidateRepCodes zstd4k_ZSTD_invalidateRepCodes
+#define ZSTD_isDeterministicBuild zstd4k_ZSTD_isDeterministicBuild
 #define ZSTD_isError zstd4k_ZSTD_isError
 #define ZSTD_isFrame zstd4k_ZSTD_isFrame
 #define ZSTD_isSkippableFrame zstd4k_ZSTD_isSkippableFrame
 #define ZSTD_ldm_adjustParameters zstd4k_ZSTD_ldm_adjustParameters
 #define ZSTD_ldm_blockCompress zstd4k_ZSTD_ldm_blockCompress
 #define ZSTD_ldm_fillHashTable zstd4k_ZSTD_ldm_fillHashTable
+#define ZSTD_ldm_gear_feed zstd4k_ZSTD_ldm_gear_feed
+#define ZSTD_ldm_gear_reset zstd4k_ZSTD_ldm_gear_reset
 #define ZSTD_ldm_generateSequences zstd4k_ZSTD_ldm_generateSequences
 #define ZSTD_ldm_getMaxNbSeq zstd4k_ZSTD_ldm_getMaxNbSeq
 #define ZSTD_ldm_getTableSize zstd4k_ZSTD_ldm_getTableSize
@@ -290,5 +298,7 @@
 #define ZSTD_versionString zstd4k_ZSTD_versionString
 #define ZSTD_writeLastEmptyBlock zstd4k_ZSTD_writeLastEmptyBlock
 #define ZSTD_writeSkippableFrame zstd4k_ZSTD_writeSkippableFrame
+#define convertSequences_noRepcodes zstd4k_convertSequences_noRepcodes
+#define g_debuglevel zstd4k_g_debuglevel
 
 #endif /* ZSTD4K_RENAME_H */

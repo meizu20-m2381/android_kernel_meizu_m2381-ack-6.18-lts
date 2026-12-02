@@ -20,11 +20,6 @@
 #define LDM_MIN_MATCH_LENGTH 64
 #define LDM_HASH_RLOG 7
 
-typedef struct {
-    U64 rolling;
-    U64 stopMask;
-} ldmRollingHashState_t;
-
 /** ZSTD_ldm_gear_init():
  *
  * Initializes the rolling hash state such that it will honor the
@@ -62,8 +57,8 @@ static void ZSTD_ldm_gear_init(ldmRollingHashState_t* state, ldmParams_t const* 
  * splits. This effectively resets the hash state. This is used when skipping
  * over data, either at the beginning of a block, or skipping sections.
  */
-static void ZSTD_ldm_gear_reset(ldmRollingHashState_t* state,
-                                BYTE const* data, size_t minMatchLength)
+void ZSTD_ldm_gear_reset(ldmRollingHashState_t* state,
+                        BYTE const* data, size_t minMatchLength)
 {
     U64 hash = state->rolling;
     size_t n = 0;
@@ -82,6 +77,7 @@ static void ZSTD_ldm_gear_reset(ldmRollingHashState_t* state,
         GEAR_ITER_ONCE();
     }
 #undef GEAR_ITER_ONCE
+    state->rolling = hash;
 }
 
 /** ZSTD_ldm_gear_feed():
@@ -93,9 +89,9 @@ static void ZSTD_ldm_gear_reset(ldmRollingHashState_t* state,
  *
  * Precondition: The splits array must not be full.
  * Returns: The number of bytes processed. */
-static size_t ZSTD_ldm_gear_feed(ldmRollingHashState_t* state,
-                                 BYTE const* data, size_t size,
-                                 size_t* splits, unsigned* numSplits)
+size_t ZSTD_ldm_gear_feed(ldmRollingHashState_t* state,
+                         BYTE const* data, size_t size,
+                         size_t* splits, unsigned* numSplits)
 {
     size_t n;
     U64 hash, mask;
@@ -152,7 +148,11 @@ void ZSTD_ldm_adjustParameters(ldmParams_t* params,
         }
     }
     if (params->hashLog == 0) {
-        params->hashLog = BOUNDED(ZSTD_HASHLOG_MIN, params->windowLog - params->hashRateLog, ZSTD_HASHLOG_MAX);
+        if (params->windowLog <= params->hashRateLog) {
+            params->hashLog = ZSTD_HASHLOG_MIN;
+        } else {
+            params->hashLog = BOUNDED(ZSTD_HASHLOG_MIN, params->windowLog - params->hashRateLog, ZSTD_HASHLOG_MAX);
+        }
     }
     if (params->minMatchLength == 0) {
         params->minMatchLength = LDM_MIN_MATCH_LENGTH;
@@ -483,7 +483,7 @@ size_t ZSTD_ldm_generateSequences_internal(
                 rawSeqStore->size++;
             }
 
-            /* Insert the zcur entry into the hash table --- it must be
+            /* Insert the current entry into the hash table --- it must be
              * done after the previous block to avoid clobbering bestEntry */
             ZSTD_ldm_insertEntry(ldmState, hash, newEntry, params->bucketSizeLog);
 
@@ -634,7 +634,7 @@ ZSTD_ldm_skipSequences(RawSeqStore_t* rawSeqStore, size_t srcSize, U32 const min
  * If the sequence length is longer than remaining then the sequence is split
  * between this block and the next.
  *
- * Returns the zcur sequence to handle, or if the rest of the block should
+ * Returns the current sequence to handle, or if the rest of the block should
  * be literals, it returns a sequence with offset == 0.
  */
 static rawSeq maybeSplitSequence(RawSeqStore_t* rawSeqStore,
