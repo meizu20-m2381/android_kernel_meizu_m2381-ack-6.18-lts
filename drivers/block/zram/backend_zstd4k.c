@@ -10,38 +10,23 @@
 #include "zstd4k/zstd_errors.h"
 #include "backend_zstd4k.h"
 
-#define ZSTD4K_LEVEL		1
-
 static int zstd4k_strategy = 2;	/* ZSTD_dfast */
 module_param(zstd4k_strategy, int, 0644);
 MODULE_PARM_DESC(zstd4k_strategy, "zstd4k strategy: 1=fast 2=dfast (default 2)");
 
 static int zstd4k_hashlog = 12;
 module_param(zstd4k_hashlog, int, 0644);
-MODULE_PARM_DESC(zstd4k_hashlog, "zstd4k ZSTD_c_hashLog (default 12)");
+MODULE_PARM_DESC(zstd4k_hashlog, "zstd4k hashLog (default 12)");
 
 static int zstd4k_chainlog = 11;
 module_param(zstd4k_chainlog, int, 0644);
-MODULE_PARM_DESC(zstd4k_chainlog, "zstd4k ZSTD_c_chainLog (default 11)");
+MODULE_PARM_DESC(zstd4k_chainlog, "zstd4k chainLog (default 11)");
 
 struct zstd4k_ctx {
-	ZSTD_CCtx *cctx;
-	ZSTD_DCtx *dctx;
-};
-
-static void *z4k_alloc(void *opaque, size_t size)
-{
-	return kvmalloc(size, GFP_KERNEL);
-}
-
-static void z4k_free(void *opaque, void *ptr)
-{
-	kvfree(ptr);
-}
-
-static const ZSTD_customMem z4k_mem = {
-	.customAlloc = z4k_alloc,
-	.customFree  = z4k_free,
+	ZSTD4K_CCtx *cctx;
+	ZSTD4K_DCtx *dctx;
+	void *cspace;
+	void *dspace;
 };
 
 static void zstd4k_release_params(struct zcomp_params *params)
@@ -59,10 +44,8 @@ static void zstd4k_destroy(struct zcomp_ctx *ctx)
 
 	if (!zctx)
 		return;
-	if (zctx->cctx)
-		ZSTD_freeCCtx(zctx->cctx);
-	if (zctx->dctx)
-		ZSTD_freeDCtx(zctx->dctx);
+	kvfree(zctx->dspace);
+	kvfree(zctx->cspace);
 	kfree(zctx);
 	ctx->context = NULL;
 }
@@ -70,39 +53,34 @@ static void zstd4k_destroy(struct zcomp_ctx *ctx)
 static int zstd4k_create(struct zcomp_params *params, struct zcomp_ctx *ctx)
 {
 	struct zstd4k_ctx *zctx;
-	ZSTD_CCtx *c;
-	ZSTD_DCtx *d;
-	size_t z;
+	size_t csize = ZSTD4K_sizeof_CCtx();
+	size_t dsize = ZSTD4K_sizeof_DCtx();
 	int strat = (params->level == 1 || zstd4k_strategy == 1) ? ZSTD_fast : ZSTD_dfast;
 
 	zctx = kzalloc(sizeof(*zctx), GFP_KERNEL);
 	if (!zctx)
 		return -ENOMEM;
-	c = ZSTD_createCCtx_advanced(z4k_mem);
-	d = ZSTD_createDCtx_advanced(z4k_mem);
-	if (!c || !d) {
-		if (c) ZSTD_freeCCtx(c);
-		if (d) ZSTD_freeDCtx(d);
-		kfree(zctx);
-		return -ENOMEM;
-	}
-	z = ZSTD_CCtx_setParameter(c, ZSTD_c_compressionLevel, ZSTD4K_LEVEL);
-	if (!ZSTD_isError(z))
-		z = ZSTD_CCtx_setParameter(c, ZSTD_c_strategy, strat);
-	if (!ZSTD_isError(z))
-		z = ZSTD_CCtx_setParameter(c, ZSTD_c_hashLog, zstd4k_hashlog);
-	if (!ZSTD_isError(z))
-		z = ZSTD_CCtx_setParameter(c, ZSTD_c_chainLog, zstd4k_chainlog);
-	if (ZSTD_isError(z)) {
-		ZSTD_freeCCtx(c);
-		ZSTD_freeDCtx(d);
-		kfree(zctx);
-		return -EINVAL;
-	}
-	zctx->cctx = c;
-	zctx->dctx = d;
+
+	zctx->cspace = kvmalloc(csize, GFP_KERNEL);
+	zctx->dspace = kvmalloc(dsize, GFP_KERNEL);
+	if (!zctx->cspace || !zctx->dspace)
+		goto err;
+
+	zctx->cctx = ZSTD4K_initStaticCCtx(zctx->cspace, csize, strat,
+					   (unsigned)zstd4k_hashlog,
+					   (unsigned)zstd4k_chainlog);
+	zctx->dctx = ZSTD4K_initStaticDCtx(zctx->dspace, dsize);
+	if (!zctx->cctx || !zctx->dctx)
+		goto err;
+
 	ctx->context = zctx;
 	return 0;
+
+err:
+	kvfree(zctx->dspace);
+	kvfree(zctx->cspace);
+	kfree(zctx);
+	return -ENOMEM;
 }
 
 static int zstd4k_compress(struct zcomp_params *params, struct zcomp_ctx *ctx,
