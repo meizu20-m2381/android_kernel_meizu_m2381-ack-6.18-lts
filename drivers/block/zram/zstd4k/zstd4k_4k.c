@@ -87,17 +87,11 @@ struct ZSTD4K_CCtx_s {
     FSE_CTable defLL[FSE_CTABLE_SIZE_U32(ZSTD4K_DEF_LL_LOG, ZSTD4K_MAX_LL)];
     FSE_CTable defOF[FSE_CTABLE_SIZE_U32(ZSTD4K_DEF_OF_LOG, ZSTD4K_MAX_OF)];
     FSE_CTable defML[FSE_CTABLE_SIZE_U32(ZSTD4K_DEF_ML_LOG, ZSTD4K_MAX_ML)];
-    /* Scratch tables overlapped: literals first, then sequences */
-    union {
-        HUF_CElt hufCTable[HUF_CTABLE_SIZE_ST(HUF_SYMBOLVALUE_MAX)];
 #if !ZSTD4K_STATIC_FSE
-        struct {
-            FSE_CTable fseLL[FSE_CTABLE_SIZE_U32(ZSTD4K_LL_FSE_LOG, ZSTD4K_MAX_LL)];
-            FSE_CTable fseOF[FSE_CTABLE_SIZE_U32(ZSTD4K_OF_FSE_LOG, ZSTD4K_MAX_OF)];
-            FSE_CTable fseML[FSE_CTABLE_SIZE_U32(ZSTD4K_ML_FSE_LOG, ZSTD4K_MAX_ML)];
-        } fse;
+    FSE_CTable fseLL[FSE_CTABLE_SIZE_U32(ZSTD4K_LL_FSE_LOG, ZSTD4K_MAX_LL)];
+    FSE_CTable fseOF[FSE_CTABLE_SIZE_U32(ZSTD4K_OF_FSE_LOG, ZSTD4K_MAX_OF)];
+    FSE_CTable fseML[FSE_CTABLE_SIZE_U32(ZSTD4K_ML_FSE_LOG, ZSTD4K_MAX_ML)];
 #endif
-    } scratch;
     U32 entropyWksp[HUF_WORKSPACE_SIZE / sizeof(U32)];
 };
 
@@ -286,7 +280,7 @@ compressBlock_doubleFast4K_generic(ZSTD4K_CCtx *cctx, const BYTE *const src,
     };
     U16 *const hashLong = cctx->hashLong;
     U16 *const hashSmall = cctx->hashSmall;
-    U32 const mls = 5;
+    U32 const mls = 4;
     U16 const tag = cctx->genTag;
 
     const BYTE *const istart = src;
@@ -327,7 +321,7 @@ compressBlock_doubleFast4K_generic(ZSTD4K_CCtx *cctx, const BYTE *const src,
             hashLong[hl0] = taggedCurr;
             hashSmall[hs0] = taggedCurr;
 
-            if (offset_1 > 0 && offset_1 <= curr + 1 &&
+            if (offset_1 <= curr + 1 &&
                 UNLIKELY(MEM_read32(ip + 1 - offset_1) == MEM_read32(ip + 1))) {
                 mLength = ZSTD_count(ip + 5, ip + 1 - offset_1 + 4, iend) + 4;
                 ip++;
@@ -632,32 +626,35 @@ compressLiterals4K(ZSTD4K_CCtx *cctx, BYTE *dst, size_t dstCapacity,
         U32 const singleStream = (litSize < 256);
         int const suspectUncompressible = (nbSeq == 0) || (litSize >= (size_t)nbSeq * 20);
         int const flags = suspectUncompressible ? HUF_flags_suspectUncompressible : 0;
-        HUF_repeat repeat = HUF_repeat_none;
         size_t cLitSize;
 
         if (UNLIKELY(dstCapacity < lhSize + 1))
             return ERROR(dstSize_tooSmall);
 
+        /* Each page builds an independent Huffman table. */
         if (singleStream) {
             cLitSize = HUF_compress1X_repeat(
                 dst + lhSize, dstCapacity - lhSize,
                 src, litSize,
                 HUF_SYMBOLVALUE_MAX, ZSTD4K_HUF_MAX_LOG,
                 cctx->entropyWksp, sizeof(cctx->entropyWksp),
-                cctx->scratch.hufCTable, &repeat, flags);
+                NULL, NULL, flags);
         } else {
             cLitSize = HUF_compress4X_repeat(
                 dst + lhSize, dstCapacity - lhSize,
                 src, litSize,
                 HUF_SYMBOLVALUE_MAX, ZSTD4K_HUF_MAX_LOG,
                 cctx->entropyWksp, sizeof(cctx->entropyWksp),
-                cctx->scratch.hufCTable, &repeat, flags);
+                NULL, NULL, flags);
         }
 
         {
             size_t const minGain = (litSize >> 6) + 2;
-            if (cLitSize == 0 || ERR_isError(cLitSize) || cLitSize >= litSize - minGain)
+            if (cLitSize == 0 || ERR_isError(cLitSize) || cLitSize >= litSize - minGain) {
+                if (UNLIKELY(litSize + (3 + (litSize >= 32)) > dstCapacity))
+                    return ERROR(dstSize_tooSmall);
                 return writeRawLiterals4K(dst, dstCapacity, src, litSize);
+            }
             if (cLitSize == 1)
                 return writeRleLiterals4K(dst, dstCapacity, src[0], litSize);
         }
@@ -923,7 +920,7 @@ size_t ZSTD4K_compressPage(ZSTD4K_CCtx *cctx, void *dst, size_t dstCapacity,
         U32 llType, ofType, mlType;
         size_t hSz;
 
-        hSz = selectAndBuildFSE4K(&ctLL, cctx->scratch.fse.fseLL, cctx->defLL,
+        hSz = selectAndBuildFSE4K(&ctLL, cctx->fseLL, cctx->defLL,
                                   ZSTD4K_DEF_LL_LOG, ZSTD4K_LL_FSE_LOG,
                                   cctx->llCode, nbSeq, ZSTD4K_MAX_LL,
                                   op, (size_t)(oend - op), &llType,
@@ -931,7 +928,7 @@ size_t ZSTD4K_compressPage(ZSTD4K_CCtx *cctx, void *dst, size_t dstCapacity,
         FORWARD_IF_ERROR(hSz, "");
         op += hSz;
 
-        hSz = selectAndBuildFSE4K(&ctOF, cctx->scratch.fse.fseOF, cctx->defOF,
+        hSz = selectAndBuildFSE4K(&ctOF, cctx->fseOF, cctx->defOF,
                                   ZSTD4K_DEF_OF_LOG, ZSTD4K_OF_FSE_LOG,
                                   cctx->ofCode, nbSeq, ZSTD4K_MAX_OF,
                                   op, (size_t)(oend - op), &ofType,
@@ -939,7 +936,7 @@ size_t ZSTD4K_compressPage(ZSTD4K_CCtx *cctx, void *dst, size_t dstCapacity,
         FORWARD_IF_ERROR(hSz, "");
         op += hSz;
 
-        hSz = selectAndBuildFSE4K(&ctML, cctx->scratch.fse.fseML, cctx->defML,
+        hSz = selectAndBuildFSE4K(&ctML, cctx->fseML, cctx->defML,
                                   ZSTD4K_DEF_ML_LOG, ZSTD4K_ML_FSE_LOG,
                                   cctx->mlCode, nbSeq, ZSTD4K_MAX_ML,
                                   op, (size_t)(oend - op), &mlType,
@@ -1232,7 +1229,7 @@ size_t ZSTD4K_decompressPage(ZSTD4K_DCtx *dctx, void *dst,
     litEnd = litPtr + litSize;
     /* dctx->litBuf has WILDCOPY_OVERLENGTH slack; raw literals in src are safe
      * for 16-byte wildcopy whenever at least 16 bytes remain in src after litEnd. */
-    if (litSize && litPtr != dctx->litBuf && (size_t)(iend - litEnd) < 16) {
+    if (litPtr != dctx->litBuf && (size_t)(iend - litEnd) < 16) {
         ZSTD_memcpy(dctx->litBuf, litPtr, litSize);
         litPtr = dctx->litBuf;
         litEnd = litPtr + litSize;
@@ -1394,29 +1391,24 @@ size_t ZSTD4K_decompressPage(ZSTD4K_DCtx *dctx, void *dst,
 
                         if (UNLIKELY(ll + ml > (size_t)(oend - op) ||
                                      ll > (size_t)(litEnd - litPtr) ||
-                                     !offset || offset > (size_t)(op - ostart) + ll))
+                                     offset > (size_t)(op - ostart) + ll))
                             return ERROR(corruption_detected);
 
                         oLitEnd = op + ll;
                         oMatchEnd = oLitEnd + ml;
                         match = oLitEnd - offset;
                         if (LIKELY(oMatchEnd <= olimit)) {
-                            if (ll) {
-                                copy16_4k(op, litPtr);
-                                if (UNLIKELY(ll > 16))
-                                    wildcopy16_4k(op + 16, litPtr + 16, (ptrdiff_t)ll - 16);
-                            }
-                            if (LIKELY(offset >= 8)) {
+                            copy16_4k(op, litPtr);
+                            if (UNLIKELY(ll > 16))
+                                wildcopy16_4k(op + 16, litPtr + 16, (ptrdiff_t)ll - 16);
+                            if (LIKELY(offset >= 16)) {
+                                copy16_4k(oLitEnd, match);
+                                if (UNLIKELY(ml > 16))
+                                    wildcopy16_4k(oLitEnd + 16, match + 16, (ptrdiff_t)ml - 16);
+                            } else if (offset >= 8) {
                                 copy8_4k(oLitEnd, match);
-                                if (ml > 8) {
-                                    if (offset >= 16) {
-                                        copy16_4k(oLitEnd + 8, match + 8);
-                                        if (UNLIKELY(ml > 24))
-                                            wildcopy16_4k(oLitEnd + 24, match + 24, (ptrdiff_t)ml - 24);
-                                    } else {
-                                        wildcopy8_4k(oLitEnd + 8, match + 8, (ptrdiff_t)ml - 8);
-                                    }
-                                }
+                                if (ml > 8)
+                                    wildcopy8_4k(oLitEnd + 8, match + 8, (ptrdiff_t)ml - 8);
                             } else if (offset == 1) {
                                 ZSTD_memset(oLitEnd, *match, ml);
                             } else {
@@ -1429,6 +1421,8 @@ size_t ZSTD4K_decompressPage(ZSTD4K_DCtx *dctx, void *dst,
                             ZSTD_memcpy(op, litPtr, ll);
                             if (offset >= ml) {
                                 ZSTD_memcpy(oLitEnd, match, ml);
+                            } else if (offset == 1) {
+                                ZSTD_memset(oLitEnd, *match, ml);
                             } else {
                                 BYTE *p = oLitEnd;
                                 while (p < oMatchEnd)
