@@ -1981,6 +1981,22 @@ static int __comp_algorithm_store(struct zram *zram, u32 prio, const char *buf)
 	if (sz > 0 && compressor[sz - 1] == '\n')
 		compressor[sz - 1] = 0x00;
 
+	if (!strcmp(compressor, "lz4") && zcomp_available_algorithm("lz4kd")) {
+		kfree(compressor);
+		compressor = kstrdup("lz4kd", GFP_KERNEL);
+	} else if (!strcmp(compressor, "zstd") && zcomp_available_algorithm("zstd4k")) {
+		kfree(compressor);
+		compressor = kstrdup("zstd4k", GFP_KERNEL);
+	} else if (!strcmp(compressor, "lz4-force")) {
+		kfree(compressor);
+		compressor = kstrdup("lz4", GFP_KERNEL);
+	} else if (!strcmp(compressor, "zstd-force")) {
+		kfree(compressor);
+		compressor = kstrdup("zstd", GFP_KERNEL);
+	}
+	if (!compressor)
+		return -ENOMEM;
+
 	if (!zcomp_available_algorithm(compressor)) {
 		kfree(compressor);
 		return -EINVAL;
