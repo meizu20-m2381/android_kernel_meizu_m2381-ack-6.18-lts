@@ -10,16 +10,19 @@ Self-built Android Common Kernel tracking upstream AOSP `android17-6.18-lts` for
 
 ## Key Changes Over Upstream `android17-6.18-lts`
 
-- `ASoC: soc-utils`: fix `dummy_dma_open()` component driver check for speaker playback
-- Built-in BakaSU (ReSukiSU fork) (`drivers/kernelsu`, `CONFIG_KSU=y`)
-- `arch/arm64/configs/m2381_lts.config`: Clang ThinLTO, Rust ashmem, BTF/eBPF and
-  AutoFDO. `CONFIG_GENDWARFKSYMS` is intentionally dropped because it is incompatible
-  with LTO. Full symbol export (`CONFIG_TRIM_UNUSED_KSYMS=n`) with
-  `CONFIG_MODVERSIONS=n`; `kernel/module/internal.h` relaxes vermagic so any 6.18.x
-  module with matching SMP/preempt/unload/arch flags can be tried. Module signatures
-  are not enforced (`MODULE_SIG_FORCE` / `MODULE_SIG_ALL` / `MODULE_SIG_PROTECT` off).
-- Additional zram compression backends (`CONFIG_ZRAM_BACKEND_LZ4KD=y`,
-  `CONFIG_ZRAM_BACKEND_ZSTD4K=y`).
+- **Built-in BakaSU**: ReSukiSU fork integrated in-tree (`CONFIG_KSU=y`, tracking BakaSU `main` at `44011d7b`).
+- **Built-in SoC & Scheduler Hot-Path Drivers**: `sched-walt` (`CONFIG_SCHED_WALT=y`), `qcom-lpm`, `qcom-cpufreq-hw`, `msm_performance`, `qcom_llcc_pmu` / `qcom_pmu_lib`, `qti_thermal_limits_dcvs`, `qcom_rpmh`, `qcom_dcvs`, `qcom_memlat`, and `qcom_bwmon` built in-tree; `kernel/module/main.c` silently skips userspace loads for already built-in modules.
+- **Built-in Zram & Compression Stack**:
+  - `CONFIG_ZRAM=y` and `CONFIG_ZSMALLOC=y` built in-tree (default `lz4`, redirected to `lz4kd`).
+  - Kernel `lib/lz4` updated to **1.11.1** (with `LZ4_WILDCOPY64` disabled for EROFS in-place decompression safety) and `lib/zstd` updated to **1.6.0**.
+  - Added `lz4kd` (`CONFIG_ZRAM_BACKEND_LZ4KD=y`) and a dedicated 4 KiB-only `zstd4k` page engine (`CONFIG_ZRAM_BACKEND_ZSTD4K=y`), with `lz4` -> `lz4kd` and `zstd` -> `zstd4k` algorithm redirection (`lz4-force` / `zstd-force` escape hatches).
+- **Compiler, AutoFDO & Performance Tuning (`arch/arm64/configs/m2381_lts.config`)**:
+  - Clang ThinLTO (`CONFIG_LTO_CLANG_THIN=y`), native ELF Rust `ashmem`, full eBPF/BTF (`CONFIG_DEBUG_INFO_BTF=y`), MLGO (`arm64-mixed`), and AutoFDO (`CONFIG_AUTOFDO_CLANG=y`) using the device-recorded ETE profile `gki/aarch64/afdo/m2381-kernel.afdo`. (`CONFIG_GENDWARFKSYMS` is dropped as incompatible with LTO.)
+  - Verified Tier-1 tuning defaults (`INIT_ON_ALLOC_DEFAULT_ON`, `SHUFFLE_PAGE_ALLOCATOR`, and `MITIGATE_SPECTRE_BRANCH_HISTORY` off; `HARDENED_USERCOPY_DEFAULT_ON`, `RANDOMIZE_KSTACK_OFFSET_DEFAULT`, and `KFENCE_SAMPLE_INTERVAL=0` disabled by default while preserving ABI).
+- **Module Compatibility & Platform Fixes**:
+  - Full symbol export (`CONFIG_TRIM_UNUSED_KSYMS=n`, `CONFIG_MODVERSIONS=n`), relaxed `same_magic()` in `kernel/module/internal.h` for cross-`6.18.*` module loading, and module signature enforcement disabled (`MODULE_SIG_ALL` / `MODULE_SIG_PROTECT` off).
+  - `ASoC: soc-utils`: fix `dummy_dma_open()` component driver check for speaker playback.
+  - `block`: order plug timestamp invalidation before detaching plug.
 
 ## Companion Repositories
 
@@ -29,14 +32,13 @@ Self-built Android Common Kernel tracking upstream AOSP `android17-6.18-lts` for
 ## Building
 
 Use Android Clang/LLD r614150. The device build uses ThinLTO, the embedded
-ARM64 MLGO model, and the bundled Google AArch64 AutoFDO profile.
+ARM64 MLGO model, and the bundled M2381 ETE AutoFDO profile (`gki/aarch64/afdo/m2381-kernel.afdo`).
 
 ```bash
 export ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu-
 make O=out gki_defconfig m2381_lts.config
 make O=out -j$(nproc) Image \
   CLANG_MLGO_INLINER_MODEL=arm64-mixed \
-  CLANG_AUTOFDO_PROFILE="$PWD/gki/aarch64/afdo/kernel.afdo" \
   'RUSTFLAGS_ashmem.o=-A unreachable_code'
 ```
 
