@@ -20,6 +20,7 @@
 #include "backend_deflate.h"
 #include "backend_842.h"
 #include "backend_lz4kd.h"
+#include "backend_mixkd.h"
 #include "backend_zstd4k.h"
 
 static const struct zcomp_ops *backends[] = {
@@ -44,6 +45,9 @@ static const struct zcomp_ops *backends[] = {
 #endif
 #if IS_ENABLED(CONFIG_ZRAM_BACKEND_LZ4KD)
 	&backend_lz4kd,
+#endif
+#if IS_ENABLED(CONFIG_ZRAM_BACKEND_MIXKD)
+	&backend_mixkd,
 #endif
 #if IS_ENABLED(CONFIG_ZRAM_BACKEND_ZSTD4K)
 	&backend_zstd4k,

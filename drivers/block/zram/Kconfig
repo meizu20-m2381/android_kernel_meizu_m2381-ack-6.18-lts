@@ -48,6 +48,13 @@ config ZRAM_BACKEND_LZ4KD
 	bool "lz4kd compression support"
 	depends on ZRAM
 
+config ZRAM_BACKEND_MIXKD
+	bool "MixKD compression support"
+	depends on ZRAM && PAGE_SIZE_4KB
+	help
+	  Enable the MixKD 4 KiB backend with mixed-width tags and
+	  backward extension of two-candidate matches.
+
 config ZRAM_BACKEND_ZSTD4K
 	bool "zstd4k compression support"
 	depends on ZRAM && PAGE_SIZE_4KB

@@ -36,6 +36,7 @@
 #include <linux/kernel_read_file.h>
 
 #include "zram_drv.h"
+#include "backend_mixkd.h"
 #include "zram_ioctl.h"
 
 static DEFINE_IDR(zram_index_idr);
@@ -54,6 +55,13 @@ static unsigned int num_devices = 1;
  * uncompressed in memory.
  */
 static size_t huge_class_size;
+
+#if IS_ENABLED(CONFIG_ZRAM_BACKEND_MIXKD)
+size_t zram_huge_class_size(void)
+{
+	return READ_ONCE(huge_class_size);
+}
+#endif
 
 static const struct block_device_operations zram_devops;
 
@@ -2319,8 +2327,8 @@ static bool zram_meta_alloc(struct zram *zram, u64 disksize)
 		return false;
 	}
 
-	if (!huge_class_size)
-		huge_class_size = zs_huge_class_size(zram->mem_pool);
+	if (!READ_ONCE(huge_class_size))
+		WRITE_ONCE(huge_class_size, zs_huge_class_size(zram->mem_pool));
 
 	for (index = 0; index < num_pages; index++)
 		slot_lock_init(zram, index);
