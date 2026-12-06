@@ -39,6 +39,9 @@
 #include <linux/completion.h>
 #include <linux/refcount.h>
 #include <linux/sizes.h>
+#include <linux/hashtable.h>
+#include <linux/shrinker.h>
+#include <linux/timer.h>
 
 #include "zram_drv.h"
 #include "backend_mixkd.h"
@@ -520,11 +523,260 @@ struct zram_wb_object {
 };
 
 struct zram_wb_extent {
+	struct list_head cache_entries;
 	refcount_t refs;
 	unsigned long first_block;
 	unsigned int nr_pages;
 	struct zram_wb_object objects[];
 };
+
+#define ZRAM_WB_CACHE_DEFAULT		SZ_4M
+#define ZRAM_WB_CACHE_MAX		SZ_64M
+#define ZRAM_WB_CACHE_TTL_MS		500
+
+struct zram_wb_cache_entry {
+	struct hlist_node hash;
+	struct list_head lru;
+	struct list_head extent_link;
+	struct page *page;
+	unsigned long block;
+	unsigned long expires;
+};
+
+struct zram_wb_cache {
+	spinlock_t lock;
+	DECLARE_HASHTABLE(blocks, 8);
+	struct list_head lru;
+	struct timer_list timer;
+	struct shrinker *shrinker;
+	unsigned long limit;
+	unsigned long nr_pages;
+	u64 hits;
+	u64 misses;
+};
+
+/*
+ * Every entry is linked to its extent and removed before the corresponding
+ * disk blocks can be reused. Readers and cache insertion hold an extent
+ * reference, so a block cannot be reallocated while they use that identity.
+ */
+static struct zram_wb_cache_entry *zram_wb_cache_find(struct zram_wb_cache *cache,
+						     unsigned long block)
+{
+	struct zram_wb_cache_entry *entry;
+
+	hash_for_each_possible(cache->blocks, entry, hash, block)
+		if (entry->block == block)
+			return entry;
+	return NULL;
+}
+
+static void zram_wb_cache_unlink(struct zram_wb_cache *cache,
+				 struct zram_wb_cache_entry *entry,
+				 struct list_head *dead)
+{
+	hash_del(&entry->hash);
+	list_del(&entry->extent_link);
+	list_move(&entry->lru, dead);
+	cache->nr_pages--;
+}
+
+static void zram_wb_cache_free_entries(struct list_head *dead)
+{
+	struct zram_wb_cache_entry *entry, *next;
+
+	list_for_each_entry_safe(entry, next, dead, lru) {
+		put_page(entry->page);
+		kfree(entry);
+	}
+}
+
+static void zram_wb_cache_touch(struct zram_wb_cache *cache,
+				struct zram_wb_cache_entry *entry)
+{
+	entry->expires = jiffies + msecs_to_jiffies(ZRAM_WB_CACHE_TTL_MS);
+	list_move_tail(&entry->lru, &cache->lru);
+	if (!timer_pending(&cache->timer))
+		mod_timer(&cache->timer, entry->expires);
+}
+
+static void zram_wb_cache_expire(struct timer_list *timer)
+{
+	struct zram_wb_cache *cache = timer_container_of(cache, timer, timer);
+	struct zram_wb_cache_entry *entry;
+	unsigned long flags;
+	LIST_HEAD(dead);
+
+	spin_lock_irqsave(&cache->lock, flags);
+	while ((entry = list_first_entry_or_null(&cache->lru,
+						  struct zram_wb_cache_entry, lru))) {
+		if (time_before(jiffies, entry->expires)) {
+			mod_timer(&cache->timer, entry->expires);
+			break;
+		}
+		zram_wb_cache_unlink(cache, entry, &dead);
+	}
+	spin_unlock_irqrestore(&cache->lock, flags);
+	zram_wb_cache_free_entries(&dead);
+}
+
+static unsigned long zram_wb_cache_count(struct shrinker *shrinker,
+					 struct shrink_control *sc)
+{
+	struct zram_wb_cache *cache = shrinker->private_data;
+
+	return READ_ONCE(cache->nr_pages);
+}
+
+static unsigned long zram_wb_cache_scan(struct shrinker *shrinker,
+					struct shrink_control *sc)
+{
+	struct zram_wb_cache *cache = shrinker->private_data;
+	unsigned long flags, removed = 0;
+	LIST_HEAD(dead);
+
+	spin_lock_irqsave(&cache->lock, flags);
+	while (removed < sc->nr_to_scan && !list_empty(&cache->lru)) {
+		zram_wb_cache_unlink(cache, list_first_entry(&cache->lru,
+				     struct zram_wb_cache_entry, lru), &dead);
+		removed++;
+	}
+	spin_unlock_irqrestore(&cache->lock, flags);
+	zram_wb_cache_free_entries(&dead);
+	return removed;
+}
+
+static void zram_wb_cache_resize(struct zram_wb_cache *cache, unsigned long limit)
+{
+	unsigned long flags;
+	LIST_HEAD(dead);
+
+	spin_lock_irqsave(&cache->lock, flags);
+	WRITE_ONCE(cache->limit, limit);
+	while (cache->nr_pages > limit)
+		zram_wb_cache_unlink(cache, list_first_entry(&cache->lru,
+				     struct zram_wb_cache_entry, lru), &dead);
+	spin_unlock_irqrestore(&cache->lock, flags);
+	zram_wb_cache_free_entries(&dead);
+}
+
+static void zram_wb_cache_init(struct zram *zram)
+{
+	struct zram_wb_cache *cache;
+
+	if (!zram->packed_wb || !zram->compressed_wb || !zram->backing_dev)
+		return;
+	cache = kzalloc(sizeof(*cache), GFP_KERNEL);
+	if (!cache)
+		return;
+	cache->shrinker = shrinker_alloc(0, "zram-wb:%s", zram->disk->disk_name);
+	if (!cache->shrinker) {
+		kfree(cache);
+		return;
+	}
+	cache->limit = zram->wb_cache_bytes >> PAGE_SHIFT;
+	spin_lock_init(&cache->lock);
+	hash_init(cache->blocks);
+	INIT_LIST_HEAD(&cache->lru);
+	timer_setup(&cache->timer, zram_wb_cache_expire, 0);
+	cache->shrinker->private_data = cache;
+	cache->shrinker->count_objects = zram_wb_cache_count;
+	cache->shrinker->scan_objects = zram_wb_cache_scan;
+	cache->shrinker->seeks = DEFAULT_SEEKS;
+	shrinker_register(cache->shrinker);
+	zram->wb_cache = cache;
+}
+
+static void zram_wb_cache_destroy(struct zram *zram)
+{
+	struct zram_wb_cache *cache = zram->wb_cache;
+
+	if (!cache)
+		return;
+	zram->wb_cache = NULL;
+	timer_shutdown_sync(&cache->timer);
+	shrinker_free(cache->shrinker);
+	zram_wb_cache_resize(cache, 0);
+	kfree(cache);
+}
+
+static void zram_wb_cache_drop_extent(struct zram_wb_cache *cache,
+				       struct zram_wb_extent *extent)
+{
+	struct zram_wb_cache_entry *entry, *next;
+	unsigned long flags;
+	LIST_HEAD(dead);
+
+	if (!cache)
+		return;
+	spin_lock_irqsave(&cache->lock, flags);
+	list_for_each_entry_safe(entry, next, &extent->cache_entries, extent_link)
+		zram_wb_cache_unlink(cache, entry, &dead);
+	spin_unlock_irqrestore(&cache->lock, flags);
+	zram_wb_cache_free_entries(&dead);
+}
+
+static struct page *zram_wb_cache_get(struct zram_wb_cache *cache,
+				       unsigned long block)
+{
+	struct zram_wb_cache_entry *entry;
+	struct page *page = NULL;
+	unsigned long flags;
+	LIST_HEAD(dead);
+
+	if (!cache || !READ_ONCE(cache->limit))
+		return NULL;
+	spin_lock_irqsave(&cache->lock, flags);
+	entry = zram_wb_cache_find(cache, block);
+	if (entry && time_before(jiffies, entry->expires)) {
+		page = entry->page;
+		get_page(page);
+		zram_wb_cache_touch(cache, entry);
+		cache->hits++;
+	} else {
+		if (entry)
+			zram_wb_cache_unlink(cache, entry, &dead);
+		cache->misses++;
+	}
+	spin_unlock_irqrestore(&cache->lock, flags);
+	zram_wb_cache_free_entries(&dead);
+	return page;
+}
+
+static void zram_wb_cache_store(struct zram_wb_cache *cache,
+				struct zram_wb_extent *extent,
+				unsigned long block, struct page *page)
+{
+	struct zram_wb_cache_entry *entry;
+	unsigned long flags;
+	LIST_HEAD(dead);
+
+	if (!cache || !READ_ONCE(cache->limit))
+		return;
+	entry = kmalloc(sizeof(*entry), GFP_NOWAIT | __GFP_NOWARN);
+	if (!entry)
+		return;
+
+	spin_lock_irqsave(&cache->lock, flags);
+	if (!cache->limit || zram_wb_cache_find(cache, block)) {
+		spin_unlock_irqrestore(&cache->lock, flags);
+		kfree(entry);
+		return;
+	}
+	if (cache->nr_pages == cache->limit)
+		zram_wb_cache_unlink(cache, list_first_entry(&cache->lru,
+				     struct zram_wb_cache_entry, lru), &dead);
+	entry->block = block;
+	entry->page = page;
+	get_page(page);
+	list_add(&entry->extent_link, &extent->cache_entries);
+	list_add_tail(&entry->lru, &cache->lru);
+	hash_add(cache->blocks, &entry->hash, block);
+	cache->nr_pages++;
+	zram_wb_cache_touch(cache, entry);
+	spin_unlock_irqrestore(&cache->lock, flags);
+	zram_wb_cache_free_entries(&dead);
+}
 
 /* Write staging only. The extent and its object descriptors survive I/O. */
 struct zram_wb_pack {
@@ -669,6 +921,56 @@ static ssize_t packed_writeback_show(struct device *dev,
 	return sysfs_emit(buf, "%d\n", zram->packed_wb);
 }
 
+static ssize_t packed_read_cache_bytes_store(struct device *dev,
+					     struct device_attribute *attr,
+					     const char *buf, size_t len)
+{
+	struct zram *zram = dev_to_zram(dev);
+	unsigned long bytes;
+
+	if (kstrtoul(buf, 0, &bytes) || !PAGE_ALIGNED(bytes) ||
+	    bytes > ZRAM_WB_CACHE_MAX)
+		return -EINVAL;
+
+	guard(rwsem_write)(&zram->init_lock);
+	zram->wb_cache_bytes = bytes;
+	if (zram->wb_cache)
+		zram_wb_cache_resize(zram->wb_cache, bytes >> PAGE_SHIFT);
+	return len;
+}
+
+static ssize_t packed_read_cache_bytes_show(struct device *dev,
+					    struct device_attribute *attr,
+					    char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+
+	guard(rwsem_read)(&zram->init_lock);
+	return sysfs_emit(buf, "%lu\n", zram->wb_cache_bytes);
+}
+
+static ssize_t packed_read_cache_stat_show(struct device *dev,
+					   struct device_attribute *attr,
+					   char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+	struct zram_wb_cache *cache;
+	unsigned long flags, pages;
+	u64 hits, misses;
+
+	guard(rwsem_read)(&zram->init_lock);
+	cache = zram->wb_cache;
+	if (!cache)
+		return sysfs_emit(buf, "0 0 0\n");
+
+	spin_lock_irqsave(&cache->lock, flags);
+	pages = cache->nr_pages;
+	hits = cache->hits;
+	misses = cache->misses;
+	spin_unlock_irqrestore(&cache->lock, flags);
+	return sysfs_emit(buf, "%lu %llu %llu\n", pages * PAGE_SIZE, hits, misses);
+}
+
 static ssize_t writeback_limit_enable_store(struct device *dev,
 					    struct device_attribute *attr,
 					    const char *buf, size_t len)
@@ -770,6 +1072,7 @@ static ssize_t writeback_batch_size_show(struct device *dev,
 
 static void reset_bdev(struct zram *zram)
 {
+	zram_wb_cache_destroy(zram);
 	zram->bd_pack_next = 1;
 	if (!zram->backing_dev)
 		return;
@@ -1012,6 +1315,7 @@ static void zram_put_wb_extent(struct zram *zram, struct zram_wb_extent *extent)
 	if (!refcount_dec_and_test(&extent->refs))
 		return;
 
+	zram_wb_cache_drop_extent(zram->wb_cache, extent);
 	for (i = 0; i < extent->nr_pages; i++)
 		zram_release_bdev_block(zram, extent->first_block + i);
 	kfree(extent);
@@ -1698,6 +2002,7 @@ static int zram_submit_pack(struct zram *zram, struct zram_wb_ctl *ctl,
 	extent->first_block = req->blk_idx;
 	extent->nr_pages = pages;
 	refcount_set(&extent->refs, 1);
+	INIT_LIST_HEAD(&extent->cache_entries);
 	for (i = 0; i < pack->nr_slots; i++) {
 		extent->objects[i].extent = extent;
 		extent->objects[i].offset = pack->offsets[i];
@@ -2128,6 +2433,8 @@ struct zram_packed_io {
 	struct page *dst;
 	u32 index;
 	unsigned int nr_pages;
+	unsigned int read_mask;
+	unsigned long first_block;
 	bool direct;
 	struct page *pages[2];
 	struct bio_vec vecs[2];
@@ -2178,7 +2485,7 @@ static void zram_free_packed_io(struct zram_packed_io *io)
 	bio_uninit(&io->bio);
 	if (!io->direct)
 		for (i = 0; i < io->nr_pages; i++)
-			__free_page(io->pages[i]);
+			put_page(io->pages[i]);
 	zram_put_wb_extent(io->zram, io->packed.object->extent);
 	kfree(io);
 }
@@ -2188,15 +2495,24 @@ static void zram_packed_read_work(struct work_struct *work)
 	struct zram_packed_io *io = container_of(work, struct zram_packed_io, work);
 	struct zram_prefetch_ctl *pf_ctl = io->pf_ctl;
 	struct bio *parent = io->parent;
+	unsigned int i;
 
-	/* Partial-I/O callers must submit outside of their original BIO. */
-	if (!parent && !pf_ctl)
-		io->error = submit_bio_wait(&io->bio);
-	else
-		io->error = blk_status_to_errno(io->bio.bi_status);
+	if (io->read_mask) {
+		/* Submit synchronous reads outside their original BIO. */
+		if (!parent && !pf_ctl)
+			io->error = submit_bio_wait(&io->bio);
+		else
+			io->error = blk_status_to_errno(io->bio.bi_status);
+	}
 
-	if (!io->error && !io->direct)
+	if (!io->error && !io->direct) {
+		for (i = 0; i < io->nr_pages; i++)
+			if (io->read_mask & BIT(i))
+				zram_wb_cache_store(io->zram->wb_cache,
+						    io->packed.object->extent,
+						    io->first_block + i, io->pages[i]);
 		io->error = zram_decode_packed(io);
+	}
 
 	if (pf_ctl) {
 		if (!io->error &&
@@ -2241,7 +2557,7 @@ static int zram_read_packed(struct zram *zram, struct page *page, u32 index,
 	struct zram_wb_extent *extent = packed->object->extent;
 	unsigned int offset = packed->object->offset;
 	struct zram_packed_io *io;
-	unsigned int pages, i;
+	unsigned int pages, i, misses;
 	int err;
 
 	io = kzalloc(sizeof(*io), GFP_NOIO);
@@ -2259,21 +2575,47 @@ static int zram_read_packed(struct zram *zram, struct page *page, u32 index,
 
 	pages = DIV_ROUND_UP(offset_in_page(offset) + packed->size, PAGE_SIZE);
 	io->direct = pages == 1 && packed->size == PAGE_SIZE;
+	io->first_block = extent->first_block + (offset >> PAGE_SHIFT);
 	bio_init(&io->bio, zram->bdev, io->vecs, pages,
 		 parent ? parent->bi_opf : REQ_OP_READ);
-	io->bio.bi_iter.bi_sector = zram_backing_sector(zram, extent->first_block +
-						       (offset >> PAGE_SHIFT));
 	for (i = 0; i < pages; i++) {
-		io->pages[i] = io->direct ? page : alloc_page(GFP_NOIO);
-		if (!io->pages[i]) {
-			zram_free_packed_io(io);
-			return -ENOMEM;
+		if (io->direct) {
+			io->pages[i] = page;
+		} else {
+			io->pages[i] = zram_wb_cache_get(zram->wb_cache,
+							 io->first_block + i);
+			if (io->pages[i])
+				goto next;
+
+			io->pages[i] = alloc_page(GFP_NOIO);
+			if (!io->pages[i]) {
+				zram_free_packed_io(io);
+				return -ENOMEM;
+			}
 		}
-		io->nr_pages++;
+
+		io->read_mask |= BIT(i);
 		__bio_add_page(&io->bio, io->pages[i], PAGE_SIZE, 0);
+next:
+		io->nr_pages++;
 	}
 
-	atomic64_add(pages, &zram->stats.bd_reads);
+	if (!io->read_mask) {
+		if (pf_ctl) {
+			atomic_inc(&pf_ctl->num_inflight);
+			zram_packed_read_work(&io->work);
+			return 0;
+		}
+		err = zram_decode_packed(io);
+		zram_free_packed_io(io);
+		return err;
+	}
+
+	/* There are at most two pages, so any remaining misses are contiguous. */
+	misses = hweight32(io->read_mask);
+	io->bio.bi_iter.bi_sector = zram_backing_sector(zram, io->first_block +
+						       __ffs(io->read_mask));
+	atomic64_add(misses, &zram->stats.bd_reads);
 	if (parent || pf_ctl) {
 		io->bio.bi_end_io = zram_packed_read_endio;
 		io->bio.bi_private = io;
@@ -2464,6 +2806,7 @@ static int read_from_bdev(struct zram *zram, struct page *page, u32 index,
 	return read_from_bdev_async(zram, page, index, blk_idx, parent);
 }
 #else
+static inline void zram_wb_cache_init(struct zram *zram) {}
 static inline void reset_bdev(struct zram *zram) {};
 static int read_from_bdev(struct zram *zram, struct page *page, u32 index,
 			  unsigned long blk_idx, struct bio *parent)
@@ -3918,6 +4261,7 @@ static ssize_t disksize_store(struct device *dev, struct device_attribute *attr,
 		zram->comps[prio] = comp;
 		zram->num_active_comps++;
 	}
+	zram_wb_cache_init(zram);
 	zram->disksize = disksize;
 	set_capacity_and_notify(zram->disk, zram->disksize >> SECTOR_SHIFT);
 
@@ -4012,6 +4356,8 @@ static DEVICE_ATTR_RW(writeback_limit_enable);
 static DEVICE_ATTR_RW(writeback_batch_size);
 static DEVICE_ATTR_RW(compressed_writeback);
 static DEVICE_ATTR_RW(packed_writeback);
+static DEVICE_ATTR_RW(packed_read_cache_bytes);
+static DEVICE_ATTR_RO(packed_read_cache_stat);
 #endif
 #ifdef CONFIG_ZRAM_MULTI_COMP
 static DEVICE_ATTR_RW(recomp_algorithm);
@@ -4040,6 +4386,8 @@ static struct attribute *zram_disk_attrs[] = {
 	&dev_attr_writeback_batch_size.attr,
 	&dev_attr_compressed_writeback.attr,
 	&dev_attr_packed_writeback.attr,
+	&dev_attr_packed_read_cache_bytes.attr,
+	&dev_attr_packed_read_cache_stat.attr,
 #endif
 	&dev_attr_io_stat.attr,
 	&dev_attr_mm_stat.attr,
@@ -4100,6 +4448,7 @@ static int zram_add(void)
 #ifdef CONFIG_ZRAM_WRITEBACK
 	zram->wb_batch_size = 32;
 	zram->compressed_wb = true;
+	zram->wb_cache_bytes = ZRAM_WB_CACHE_DEFAULT;
 #endif
 
 	/* gendisk structure */

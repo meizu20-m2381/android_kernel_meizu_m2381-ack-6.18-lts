@@ -195,3 +195,26 @@ Description:
 		variable-size objects per backing page. With it disabled, BIOs
 		gather uncompressed pages. Backing usage and writeback limits
 		count physical backing pages, as measured in 4 KiB units.
+
+What:		/sys/block/zram<id>/packed_read_cache_bytes
+Date:		December 2026
+Contact:	linux-block@vger.kernel.org
+Description:
+		Upper bound in bytes for the volatile backing read cache used
+		by packed compressed writeback. Accepts a PAGE_SIZE multiple,
+		up to 64 MiB. The default is 4 MiB. Zero disables the cache
+		and drops its pages. Can be configured while in use.
+
+		The cache retains blocks already read from backing storage.
+		It expires blocks idle for 500 ms, evicts the least recently
+		used blocks when full and allows reclaim under memory pressure.
+		A released extent invalidates all its cache entries before its
+		backing blocks are reused. Reset destroys the current cache.
+
+What:		/sys/block/zram<id>/packed_read_cache_stat
+Date:		December 2026
+Contact:	linux-block@vger.kernel.org
+Description:
+		Three values: resident cache bytes, hits and misses. Hits and
+		misses count backing pages, including partially cached reads.
+		Reads bypassing the cache are excluded. Reset clears statistics.

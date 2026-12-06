@@ -158,6 +158,8 @@ struct zram {
 	bool wb_limit_enable;
 	bool compressed_wb;
 	bool packed_wb;
+	struct zram_wb_cache *wb_cache;
+	unsigned long wb_cache_bytes;
 	unsigned long bd_pack_next;
 	u32 wb_batch_size;
 	u64 bd_wb_limit;
