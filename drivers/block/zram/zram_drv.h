@@ -150,6 +150,10 @@ struct zram {
 	bool claim; /* Protected by disk->open_mutex */
 #ifdef CONFIG_ZRAM_WRITEBACK
 	struct file *backing_dev;
+#ifdef CONFIG_ZRAM_WRITEBACK_FILE
+	struct swap_info_struct *backing_file;
+	unsigned long bd_next;
+#endif
 	bool wb_limit_enable;
 	bool compressed_wb;
 	u32 wb_batch_size;

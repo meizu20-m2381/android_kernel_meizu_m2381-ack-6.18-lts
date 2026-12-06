@@ -4665,6 +4665,20 @@ retry:
 		pblock = map.m_pblk;
 		nr_pblocks = map.m_len;
 
+		if (sis->flags & SWP_FILE_BACKING) {
+			if (!(map.m_flags & F2FS_MAP_MAPPED) ||
+			    (map.m_flags & F2FS_MAP_DELALLOC) || !nr_pblocks ||
+			    nr_pblocks - 1 > U32_MAX - pblock ||
+			    !f2fs_is_valid_blkaddr(sbi, pblock, DATA_GENERIC) ||
+			    !f2fs_is_valid_blkaddr(sbi, pblock + nr_pblocks - 1,
+						    DATA_GENERIC)) {
+				ret = -EINVAL;
+				goto out;
+			}
+			/* This file is already allocated in the pinned area. */
+			last_extent = true;
+		}
+
 		if (!last_extent &&
 			((pblock - SM_I(sbi)->main_blkaddr) % blks_per_sec ||
 			nr_pblocks % blks_per_sec ||
@@ -4744,6 +4758,24 @@ static int f2fs_swap_activate(struct swap_info_struct *sis, struct file *file,
 		return -EINVAL;
 	}
 
+	if (sis->flags & SWP_FILE_BACKING) {
+		if (f2fs_is_multi_device(sbi) || f2fs_sb_has_blkzoned(sbi) ||
+		    f2fs_cp_error(sbi) || IS_DEVICE_ALIASING(inode) ||
+		    f2fs_has_inline_data(inode) || f2fs_compressed_file(inode) ||
+		    f2fs_is_atomic_file(inode))
+			return -EOPNOTSUPP;
+
+		/* Drain GC that may have observed the inode before S_SWAPFILE. */
+		f2fs_down_write(&F2FS_I(inode)->i_gc_rwsem[WRITE]);
+		ret = -EINVAL;
+		if (f2fs_is_pinned_file(inode))
+			ret = check_swap_activate(sis, file, span);
+		f2fs_up_write(&F2FS_I(inode)->i_gc_rwsem[WRITE]);
+		if (ret >= 0)
+			stat_inc_swapfile_inode(inode);
+		return ret;
+	}
+
 	ret = f2fs_convert_inline_inode(inode);
 	if (ret)
 		return ret;
@@ -4772,7 +4804,9 @@ static void f2fs_swap_deactivate(struct file *file)
 	struct inode *inode = file_inode(file);
 
 	stat_dec_swapfile_inode(inode);
-	clear_inode_flag(inode, FI_PIN_FILE);
+	/* The read-only backing handle borrowed an existing pin. */
+	if (file->f_mode & FMODE_WRITE)
+		clear_inode_flag(inode, FI_PIN_FILE);
 }
 #else
 static int f2fs_swap_activate(struct swap_info_struct *sis, struct file *file,

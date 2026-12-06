@@ -15,6 +15,7 @@
 #include <linux/slab.h>
 #include <linux/kernel_stat.h>
 #include <linux/swap.h>
+#include <linux/magic.h>
 #include <linux/vmalloc.h>
 #include <linux/page_size_compat.h>
 #include <linux/pagemap.h>
@@ -3370,6 +3371,145 @@ static unsigned long read_swap_header(struct swap_info_struct *si,
 
 	return maxpages;
 }
+
+#ifdef CONFIG_ZRAM_WRITEBACK_FILE
+/*
+ * Prepare a private extent map using the filesystem swapfile hooks.
+ * The caller owns the file reference and must drain its BIOs before detach.
+ * Never publish this map in swap_info[] or allocate swap entries from it.
+ */
+struct swap_info_struct *swapfile_backing_attach(struct file *file)
+{
+	struct address_space *mapping = file->f_mapping;
+	struct inode *inode = file_inode(file);
+	struct vfsmount *mnt = file->f_path.mnt;
+	struct swap_info_struct *sis;
+	struct block_device *bdev = inode->i_sb->s_bdev;
+	union swap_header *header __free(kfree) = NULL;
+	unsigned long maxpages;
+	loff_t pos = 0;
+	sector_t span;
+	int error;
+
+	if (!S_ISREG(inode->i_mode) || inode->i_sb->s_magic != F2FS_SUPER_MAGIC ||
+	    !bdev || bdev_is_zoned(bdev) || bdev_read_only(bdev) ||
+	    inode->i_blkbits != PAGE_SHIFT || mapping_min_folio_order(mapping) ||
+	    !mapping->a_ops->read_folio || !mapping->a_ops->swap_activate ||
+	    !mapping->a_ops->swap_deactivate)
+		return ERR_PTR(-EOPNOTSUPP);
+
+	header = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!header)
+		return ERR_PTR(-ENOMEM);
+
+	error = mnt_want_write(mnt);
+	if (error)
+		return ERR_PTR(error);
+
+	sis = kzalloc(sizeof(*sis), GFP_KERNEL);
+	if (!sis) {
+		error = -ENOMEM;
+		goto drop_write;
+	}
+
+	sis->swap_file = file;
+	sis->bdev = bdev;
+	sis->flags = SWP_FILE_BACKING;
+	sis->swap_extent_root = RB_ROOT;
+
+	inode_lock(inode);
+	error = -ENOENT;
+	if (d_unlinked(file->f_path.dentry))
+		goto unlock_inode;
+	error = -EBUSY;
+	if (IS_SWAPFILE(inode))
+		goto unlock_inode;
+	error = -EOPNOTSUPP;
+	if (IS_ENCRYPTED(inode) || IS_VERITY(inode) ||
+	    IS_IMMUTABLE(inode) || IS_APPEND(inode))
+		goto unlock_inode;
+	error = -EACCES;
+	if (!uid_eq(inode->i_uid, GLOBAL_ROOT_UID) || inode->i_mode & 0077)
+		goto unlock_inode;
+
+	/* Block writable opens, including a racing swapon on the same inode. */
+	error = deny_write_access(file);
+	if (error)
+		goto unlock_inode;
+
+	inode->i_flags |= S_SWAPFILE;
+	error = inode_drain_writes(inode);
+	if (error)
+		goto clear_swapfile;
+
+	error = kernel_read(file, header, PAGE_SIZE, &pos);
+	if (error != PAGE_SIZE) {
+		if (error >= 0)
+			error = -EINVAL;
+		goto clear_swapfile;
+	}
+	maxpages = read_swap_header(sis, header, inode);
+	error = -EINVAL;
+	if (maxpages < 2)
+		goto clear_swapfile;
+
+	sis->max = maxpages;
+	sis->pages = maxpages - 1;
+	error = setup_swap_extents(sis, &span);
+	if (error < 0)
+		goto clear_swapfile;
+	error = -EINVAL;
+	if (sis->max != maxpages || sis->pages != maxpages - 1)
+		goto clear_swapfile;
+
+	/* Keep the mount writable without holding a filesystem freeze lock. */
+	error = mnt_get_write_access(mnt);
+	if (error)
+		goto clear_swapfile;
+
+	inode_unlock(inode);
+	mnt_drop_write(mnt);
+	return sis;
+
+clear_swapfile:
+	destroy_swap_extents(sis);
+	inode->i_flags &= ~S_SWAPFILE;
+	allow_write_access(file);
+unlock_inode:
+	inode_unlock(inode);
+	kfree(sis);
+drop_write:
+	mnt_drop_write(mnt);
+	return ERR_PTR(error);
+}
+EXPORT_SYMBOL_GPL(swapfile_backing_attach);
+
+void swapfile_backing_detach(struct swap_info_struct *sis)
+{
+	struct file *file = sis->swap_file;
+	struct inode *inode = file_inode(file);
+
+	inode_lock(inode);
+	destroy_swap_extents(sis);
+	/* Drop any clean page cache populated by file readers during use. */
+	invalidate_mapping_pages(file->f_mapping, 1, (pgoff_t)-1);
+	inode->i_flags &= ~S_SWAPFILE;
+	allow_write_access(file);
+	inode_unlock(inode);
+	mnt_put_write_access(file->f_path.mnt);
+	kfree(sis);
+}
+EXPORT_SYMBOL_GPL(swapfile_backing_detach);
+
+sector_t swapfile_backing_sector(struct swap_info_struct *sis, pgoff_t offset)
+{
+	struct swap_extent *extent = offset_to_swap_extent(sis, offset);
+
+	return (extent->start_block + offset - extent->start_page) <<
+	       (PAGE_SHIFT - 9);
+}
+EXPORT_SYMBOL_GPL(swapfile_backing_sector);
+#endif
 
 static int setup_swap_map(struct swap_info_struct *si,
 			  union swap_header *swap_header,

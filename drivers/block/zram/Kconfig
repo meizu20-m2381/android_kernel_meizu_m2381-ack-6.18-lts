@@ -143,6 +143,15 @@ config ZRAM_WRITEBACK
 
 	 See Documentation/admin-guide/blockdev/zram.rst for more information.
 
+config ZRAM_WRITEBACK_FILE
+	bool "Allow zram writeback to an F2FS swapfile"
+	depends on ZRAM_WRITEBACK && SWAP && F2FS_FS
+	default y
+	help
+	  Allow a dedicated F2FS swapfile to back zram writeback. The file
+	  must have a swap header and stable disk extents. Reads and writes
+	  are submitted directly to the filesystem's block device.
+
 config ZRAM_TRACK_ENTRY_ACTIME
 	bool "Track access time of zram entries"
 	depends on ZRAM

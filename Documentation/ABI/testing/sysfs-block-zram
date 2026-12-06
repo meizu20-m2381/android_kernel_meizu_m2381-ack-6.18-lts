@@ -91,6 +91,20 @@ Description:
 		device for zram to write incompressible pages.
 		For using, user should enable CONFIG_ZRAM_WRITEBACK.
 
+What:		/sys/block/zram<id>/backing_file
+Date:		December 2026
+Description:
+		Write the path of a dedicated, root-owned and private F2FS
+		swapfile before setting disksize. Pin the file on F2FS before
+		allocating its blocks and initialize it with mkswap. The file
+		must be fully allocated on single-device, non-zoned F2FS and
+		must not use filesystem-level encryption or compression.
+
+		zram reserves the swap header and submits I/O directly to the
+		filesystem's block device. The file must not be used by swapon
+		while attached. The selected path is readable in backing_dev.
+		A zram reset detaches the file and releases its exclusive claim.
+
 What:		/sys/block/zram<id>/idle
 Date:		November 2018
 Contact:	Minchan Kim <minchan@kernel.org>

@@ -218,6 +218,7 @@ enum {
 	__SWP_READ_SYNCHRONOUS_IO = (1 << 12),	/* synchronous read IO is efficient */
 	__SWP_WRITE_SYNCHRONOUS_IO = (1 << 13),	/* synchronous write IO is efficient */
 	SWP_SYNCHRONOUS_IO = (__SWP_READ_SYNCHRONOUS_IO | __SWP_WRITE_SYNCHRONOUS_IO),
+	SWP_FILE_BACKING = (1 << 14),	/* private file backing, no VM swap */
 					/* add others here before... */
 };
 
@@ -437,6 +438,12 @@ extern void __meminit kswapd_run(int nid);
 extern void __meminit kswapd_stop(int nid);
 
 #ifdef CONFIG_SWAP
+
+#ifdef CONFIG_ZRAM_WRITEBACK_FILE
+struct swap_info_struct *swapfile_backing_attach(struct file *file);
+void swapfile_backing_detach(struct swap_info_struct *sis);
+sector_t swapfile_backing_sector(struct swap_info_struct *sis, pgoff_t offset);
+#endif
 
 int add_swap_extent(struct swap_info_struct *sis, unsigned long start_page,
 		unsigned long nr_pages, sector_t start_block);

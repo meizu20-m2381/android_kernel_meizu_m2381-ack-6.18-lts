@@ -3046,6 +3046,10 @@ static int f2fs_defragment_range(struct f2fs_sb_info *sbi,
 	f2fs_balance_fs(sbi, true);
 
 	inode_lock(inode);
+	if (IS_SWAPFILE(inode)) {
+		err = -ETXTBSY;
+		goto unlock_out;
+	}
 	pg_start = range->start >> PAGE_SHIFT;
 	pg_end = min_t(pgoff_t,
 				(range->start + range->len) >> PAGE_SHIFT,
@@ -3623,6 +3627,8 @@ int f2fs_fileattr_set(struct mnt_idmap *idmap,
 	u32 iflags;
 	int err;
 
+	if (IS_SWAPFILE(inode))
+		return -ETXTBSY;
 	if (unlikely(f2fs_cp_error(F2FS_I_SB(inode))))
 		return -EIO;
 	if (!f2fs_is_checkpoint_ready(F2FS_I_SB(inode)))
@@ -3651,6 +3657,10 @@ int f2fs_pin_file_control(struct inode *inode, bool inc)
 
 	if (IS_DEVICE_ALIASING(inode))
 		return -EINVAL;
+
+	/* Active swap extents must remain stable even under foreground GC. */
+	if (IS_SWAPFILE(inode))
+		return -EBUSY;
 
 	if (fi->i_gc_failures >= sbi->gc_pin_file_threshold) {
 		f2fs_warn(sbi, "%s: Enable GC = ino %lx after %x GC trials",
@@ -3691,6 +3701,10 @@ static int f2fs_ioc_set_pin_file(struct file *filp, unsigned long arg)
 
 	inode_lock(inode);
 
+	if (IS_SWAPFILE(inode)) {
+		ret = -ETXTBSY;
+		goto out;
+	}
 	if (f2fs_is_atomic_file(inode)) {
 		ret = -EINVAL;
 		goto out;

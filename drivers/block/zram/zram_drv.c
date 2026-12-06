@@ -35,6 +35,7 @@
 #include <linux/part_stat.h>
 #include <linux/scatterlist.h>
 #include <linux/kernel_read_file.h>
+#include <linux/swap.h>
 
 #include "zram_drv.h"
 #include "backend_mixkd.h"
@@ -690,7 +691,13 @@ static void reset_bdev(struct zram *zram)
 	if (!zram->backing_dev)
 		return;
 
-	/* hope filp_close flush all of IO */
+#ifdef CONFIG_ZRAM_WRITEBACK_FILE
+	if (zram->backing_file) {
+		swapfile_backing_detach(zram->backing_file);
+		zram->backing_file = NULL;
+		zram->bd_next = 0;
+	}
+#endif
 	filp_close(zram->backing_dev, NULL);
 	zram->backing_dev = NULL;
 	zram->bdev = NULL;
@@ -807,11 +814,97 @@ out:
 	return err;
 }
 
+#ifdef CONFIG_ZRAM_WRITEBACK_FILE
+static ssize_t backing_file_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t len)
+{
+	char *name __free(kfree) = NULL;
+	struct zram *zram = dev_to_zram(dev);
+	struct swap_info_struct *sis;
+	struct block_device *bdev;
+	struct file *file;
+	unsigned long *bitmap;
+	size_t namesize;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
+	namesize = len - (len && buf[len - 1] == '\n');
+	if (!namesize || namesize >= PATH_MAX || memchr(buf, '\0', namesize))
+		return -EINVAL;
+	name = kmemdup_nul(buf, namesize, GFP_KERNEL);
+	if (!name)
+		return -ENOMEM;
+
+	guard(rwsem_write)(&zram->init_lock);
+	if (init_done(zram))
+		return -EBUSY;
+
+	file = filp_open(name, O_RDONLY | O_LARGEFILE | O_NOFOLLOW | O_NONBLOCK, 0);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+
+	bdev = file_inode(file)->i_sb->s_bdev;
+	if (bdev && bdev->bd_disk->major == zram_major) {
+		filp_close(file, NULL);
+		return -EINVAL;
+	}
+
+	sis = swapfile_backing_attach(file);
+	if (IS_ERR(sis)) {
+		filp_close(file, NULL);
+		return PTR_ERR(sis);
+	}
+
+	bitmap = kvcalloc(BITS_TO_LONGS(sis->max), sizeof(*bitmap), GFP_KERNEL);
+	if (!bitmap) {
+		swapfile_backing_detach(sis);
+		filp_close(file, NULL);
+		return -ENOMEM;
+	}
+
+	/* Keep the mkswap header outside the writeback slot allocator. */
+	set_bit(0, bitmap);
+	reset_bdev(zram);
+	zram->backing_file = sis;
+	zram->backing_dev = file;
+	zram->bdev = sis->bdev;
+	zram->nr_pages = sis->max;
+	zram->bitmap = bitmap;
+	zram->bd_next = 1;
+	return len;
+}
+#endif
+
+static sector_t zram_backing_sector(struct zram *zram, unsigned long blk_idx)
+{
+#ifdef CONFIG_ZRAM_WRITEBACK_FILE
+	if (zram->backing_file)
+		return swapfile_backing_sector(zram->backing_file, blk_idx);
+#endif
+	return (sector_t)blk_idx << SECTORS_PER_PAGE_SHIFT;
+}
+
 static unsigned long zram_reserve_bdev_block(struct zram *zram)
 {
 	unsigned long blk_idx;
 
-	blk_idx = find_next_zero_bit(zram->bitmap, zram->nr_pages, 0);
+#ifdef CONFIG_ZRAM_WRITEBACK_FILE
+	if (zram->backing_file) {
+		/* Only the serialized writeback path allocates slots. */
+		blk_idx = find_next_zero_bit(zram->bitmap, zram->nr_pages,
+					     zram->bd_next);
+		if (blk_idx == zram->nr_pages) {
+			blk_idx = find_next_zero_bit(zram->bitmap, zram->bd_next, 1);
+			if (blk_idx == zram->bd_next)
+				return INVALID_BDEV_BLOCK;
+		}
+		zram->bd_next = blk_idx + 1;
+	} else
+#endif
+		blk_idx = find_first_zero_bit(zram->bitmap, zram->nr_pages);
+
 	if (blk_idx == zram->nr_pages)
 		return INVALID_BDEV_BLOCK;
 
@@ -1258,7 +1351,7 @@ static int zram_prefetch_from_bdev(struct zram *zram, struct page *page,
 	req->bio = bio;
 	req->pf_ctl = pf_ctl;
 
-	bio->bi_iter.bi_sector = blk_idx * (PAGE_SIZE >> 9);
+	bio->bi_iter.bi_sector = zram_backing_sector(zram, blk_idx);
 	bio->bi_private = req;
 	bio->bi_end_io = zram_prefetch_read_endio;
 
@@ -1410,7 +1503,7 @@ int zram_writeback_slots(struct zram *zram,
 		req->blk_idx = blk_idx;
 		req->pps = pps;
 		bio_init(&req->bio, zram->bdev, &req->bio_vec, 1, REQ_OP_WRITE);
-		req->bio.bi_iter.bi_sector = req->blk_idx * (PAGE_SIZE >> 9);
+		req->bio.bi_iter.bi_sector = zram_backing_sector(zram, req->blk_idx);
 		req->bio.bi_end_io = zram_writeback_endio;
 		__bio_add_page(&req->bio, req->page, PAGE_SIZE, 0);
 
@@ -1756,7 +1849,6 @@ static void zram_deferred_decompress(struct work_struct *w)
 static void zram_async_read_endio(struct bio *bio)
 {
 	struct zram_rb_req *req = bio->bi_private;
-	struct zram *zram = req->zram;
 
 	if (bio->bi_status) {
 		req->parent->bi_status = bio->bi_status;
@@ -1766,60 +1858,46 @@ static void zram_async_read_endio(struct bio *bio)
 		return;
 	}
 
-	/*
-	 * NOTE: zram_async_read_endio() is not exactly right place for this.
-	 * Ideally, we need to do it after ZRAM_WB check, but this requires
-	 * us to use wq path even on systems that don't enable compressed
-	 * writeback, because we cannot take slot-lock in the current context.
-	 *
-	 * Keep the existing behavior for now.
-	 */
-	if (zram->compressed_wb == false) {
-		/* No decompression needed, complete the parent IO */
-		bio_endio(req->parent);
-		bio_put(bio);
-		kfree(req);
-		return;
-	}
-
-	/*
-	 * zram decompression is sleepable, so we need to deffer it to
-	 * a preemptible context.
-	 */
+	/* Decompression needs a sleepable context. */
 	INIT_WORK(&req->work, zram_deferred_decompress);
 	queue_work(system_highpri_wq, &req->work);
 }
 
-static void read_from_bdev_async(struct zram *zram, struct page *page,
-				 u32 index, unsigned long blk_idx,
-				 struct bio *parent)
+static int read_from_bdev_async(struct zram *zram, struct page *page,
+				u32 index, unsigned long blk_idx,
+				struct bio *parent)
 {
 	struct zram_rb_req *req;
 	struct bio *bio;
 
-	req = kmalloc(sizeof(*req), GFP_NOIO);
-	if (!req)
-		return;
-
 	bio = bio_alloc(zram->bdev, 1, parent->bi_opf, GFP_NOIO);
-	if (!bio) {
-		kfree(req);
-		return;
+	if (!bio)
+		return -ENOMEM;
+
+	bio->bi_iter.bi_sector = zram_backing_sector(zram, blk_idx);
+	__bio_add_page(bio, page, PAGE_SIZE, 0);
+
+	if (!zram->compressed_wb) {
+		bio_chain(bio, parent);
+	} else {
+		req = kmalloc(sizeof(*req), GFP_NOIO);
+		if (!req) {
+			bio_put(bio);
+			return -ENOMEM;
+		}
+
+		req->zram = zram;
+		req->index = index;
+		req->blk_idx = blk_idx;
+		req->bio = bio;
+		req->parent = parent;
+		bio->bi_private = req;
+		bio->bi_end_io = zram_async_read_endio;
+		bio_inc_remaining(parent);
 	}
 
-	req->zram = zram;
-	req->index = index;
-	req->blk_idx = blk_idx;
-	req->bio = bio;
-	req->parent = parent;
-
-	bio->bi_iter.bi_sector = blk_idx * (PAGE_SIZE >> 9);
-	bio->bi_private = req;
-	bio->bi_end_io = zram_async_read_endio;
-
-	__bio_add_page(bio, page, PAGE_SIZE, 0);
-	bio_inc_remaining(parent);
 	submit_bio(bio);
+	return 0;
 }
 
 static void zram_sync_read(struct work_struct *w)
@@ -1829,7 +1907,7 @@ static void zram_sync_read(struct work_struct *w)
 	struct bio bio;
 
 	bio_init(&bio, req->zram->bdev, &bv, 1, REQ_OP_READ);
-	bio.bi_iter.bi_sector = req->blk_idx * (PAGE_SIZE >> 9);
+	bio.bi_iter.bi_sector = zram_backing_sector(req->zram, req->blk_idx);
 	__bio_add_page(&bio, req->page, PAGE_SIZE, 0);
 	req->error = submit_bio_wait(&bio);
 }
@@ -1868,8 +1946,7 @@ static int read_from_bdev(struct zram *zram, struct page *page, u32 index,
 			return -EIO;
 		return read_from_bdev_sync(zram, page, index, blk_idx);
 	}
-	read_from_bdev_async(zram, page, index, blk_idx, parent);
-	return 0;
+	return read_from_bdev_async(zram, page, index, blk_idx, parent);
 }
 #else
 static inline void reset_bdev(struct zram *zram) {};
@@ -3397,6 +3474,9 @@ static DEVICE_ATTR_RW(comp_algorithm);
 #ifdef CONFIG_ZRAM_WRITEBACK
 static DEVICE_ATTR_RO(bd_stat);
 static DEVICE_ATTR_RW(backing_dev);
+#ifdef CONFIG_ZRAM_WRITEBACK_FILE
+static DEVICE_ATTR_WO(backing_file);
+#endif
 static DEVICE_ATTR_WO(writeback);
 static DEVICE_ATTR_RW(writeback_limit);
 static DEVICE_ATTR_RW(writeback_limit_enable);
@@ -3421,6 +3501,9 @@ static struct attribute *zram_disk_attrs[] = {
 #ifdef CONFIG_ZRAM_WRITEBACK
 	&dev_attr_bd_stat.attr,
 	&dev_attr_backing_dev.attr,
+#ifdef CONFIG_ZRAM_WRITEBACK_FILE
+	&dev_attr_backing_file.attr,
+#endif
 	&dev_attr_writeback.attr,
 	&dev_attr_writeback_limit.attr,
 	&dev_attr_writeback_limit_enable.attr,
