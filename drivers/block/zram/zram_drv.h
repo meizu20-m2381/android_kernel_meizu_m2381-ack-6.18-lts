@@ -111,6 +111,12 @@ struct zram_stats {
 	atomic64_t bd_count;		/* no. of pages in backing device */
 	atomic64_t bd_reads;		/* no. of reads from backing device */
 	atomic64_t bd_writes;		/* no. of writes from backing device */
+	atomic64_t bd_packed_extents;	/* active packed extents */
+	atomic64_t bd_packed_extent_pages; /* backing pages held by extents */
+	atomic64_t bd_packed_live_objs;	/* live objects in packed extents */
+	atomic64_t bd_packed_live_bytes; /* live object bytes in extents */
+	atomic64_t bd_packed_full_allocs; /* aligned 64 KiB pack allocations */
+	atomic64_t bd_packed_fallback_allocs; /* fallback short allocations */
 #endif
 };
 
@@ -189,6 +195,8 @@ bool init_done(struct zram *zram);
 
 struct zram_pp_ctl {
 	struct list_head	pp_buckets[NUM_PP_BUCKETS];
+	struct list_head	fifo_slots;
+	bool			preserve_order;
 };
 
 struct zram_pp_ctl *init_pp_ctl(void);

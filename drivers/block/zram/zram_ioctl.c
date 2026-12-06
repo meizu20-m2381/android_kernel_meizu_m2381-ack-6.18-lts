@@ -70,7 +70,9 @@ static int zram_process_walker(pmd_t *pmd, unsigned long start,
 	u64 nr_pages = zram->disksize >> PAGE_SHIFT;
 
 	for (addr = start; addr < end; addr += PAGE_SIZE) {
-		if (private->nr_remaining_pages == 0) {
+		if (private->nr_remaining_pages == 0 ||
+		    (cmd == ZRAM_ANDROID_IOC_PROCESS_RANGE_WRITEBACK &&
+		     mmap_lock_is_contended(vma->vm_mm))) {
 			private->next_addr = addr;
 			return 1;
 		}
@@ -205,6 +207,7 @@ static int zram_ioctl_process_scan(struct zram *zram, unsigned int cmd,
 	VMA_ITERATOR(vmi, mm, start_addr);
 	/* Iterates through all the VMAs of the process */
 	mmap_read_lock(mm);
+rescan:
 	for_each_vma(vmi, vma) {
 		unsigned long start = max(vma->vm_start, start_addr);
 
@@ -214,6 +217,16 @@ static int zram_ioctl_process_scan(struct zram *zram, unsigned int cmd,
 
 		ret = walk_page_range(mm, start, vma->vm_end,
 				      &zram_walk_ops, &private);
+		if (ret > 0 && private.nr_remaining_pages > 0 &&
+		    private.next_addr < mm->task_size) {
+			start_addr = private.next_addr;
+			mmap_read_unlock(mm);
+			cond_resched();
+			mmap_read_lock(mm);
+			vma_iter_init(&vmi, mm, start_addr);
+			ret = 0;
+			goto rescan;
+		}
 		if (ret)
 			break;
 	}
@@ -263,6 +276,7 @@ static int zram_ioctl_process_writeback(struct zram *zram,
 		ret = -ENOMEM;
 		goto clear_pp_in_progress;
 	}
+	pp_ctl->preserve_order = true;
 
 	wb_ctl = init_wb_ctl(zram);
 	if (!wb_ctl) {
@@ -320,6 +334,7 @@ static int zram_ioctl_process_prefetch(struct zram *zram,
 		ret = -ENOMEM;
 		goto clear_pp_in_progress;
 	}
+	pp_ctl->preserve_order = true;
 
 	ret = zram_ioctl_process_scan(zram, ZRAM_ANDROID_IOC_PROCESS_PREFETCH,
 				      ioc_prefetch->pidfd, NULL, pp_ctl);
