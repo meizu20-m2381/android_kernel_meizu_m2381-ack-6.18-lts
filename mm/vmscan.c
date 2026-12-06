@@ -663,7 +663,7 @@ typedef enum {
 } pageout_t;
 
 static pageout_t writeout(struct folio *folio, struct address_space *mapping,
-		struct swap_iocb **plug, struct list_head *folio_list)
+		struct swap_write_plug *plug, struct list_head *folio_list)
 {
 	int res;
 
@@ -699,7 +699,7 @@ static pageout_t writeout(struct folio *folio, struct address_space *mapping,
  * pageout is called by shrink_folio_list() for each dirty folio.
  */
 static pageout_t pageout(struct folio *folio, struct address_space *mapping,
-			 struct swap_iocb **plug, struct list_head *folio_list)
+			 struct swap_write_plug *plug, struct list_head *folio_list)
 {
 	/*
 	 * We no longer attempt to writeback filesystem folios here, other
@@ -1171,7 +1171,7 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
 	unsigned int nr_reclaimed = 0, nr_demoted = 0;
 	unsigned int pgactivate = 0;
 	bool do_demote_pass;
-	struct swap_iocb *plug = NULL;
+	struct swap_write_plug plug = {};
 
 	folio_batch_init(&free_folios);
 	memset(stat, 0, sizeof(*stat));
@@ -1343,6 +1343,7 @@ retry:
 			} else {
 				trace_android_vh_shrink_folio_lock_owner_clear(folio);
 				folio_unlock(folio);
+				swap_write_unplug(&plug);
 				folio_wait_writeback(folio);
 				/* then go back and try same folio again */
 				list_add_tail(&folio->lru, folio_list);
@@ -1710,6 +1711,8 @@ keep:
 	/* 'folio_list' is always empty here */
 
 	/* Migrate folios selected for demotion */
+	swap_write_unplug(&plug);
+
 	nr_demoted = demote_folio_list(&demote_folios, pgdat, memcg);
 	nr_reclaimed += nr_demoted;
 	stat->nr_demoted += nr_demoted;
@@ -1749,8 +1752,6 @@ keep:
 	list_splice(&ret_folios, folio_list);
 	count_vm_events(PGACTIVATE, pgactivate);
 
-	if (plug)
-		swap_write_unplug(plug);
 	return nr_reclaimed;
 }
 

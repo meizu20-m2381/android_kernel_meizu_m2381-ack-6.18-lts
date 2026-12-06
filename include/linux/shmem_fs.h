@@ -12,7 +12,7 @@
 #include <linux/userfaultfd_k.h>
 #include <linux/android_vendor.h>
 
-struct swap_iocb;
+struct swap_write_plug;
 
 /* inode in-kernel data */
 
@@ -121,7 +121,7 @@ static inline bool shmem_mapping(const struct address_space *mapping)
 void shmem_unlock_mapping(struct address_space *mapping);
 struct page *shmem_read_mapping_page_gfp(struct address_space *mapping,
 					pgoff_t index, gfp_t gfp_mask);
-int shmem_writeout(struct folio *folio, struct swap_iocb **plug,
+int shmem_writeout(struct folio *folio, struct swap_write_plug *plug,
 		struct list_head *folio_list);
 void shmem_truncate_range(struct inode *inode, loff_t start, loff_t end);
 int shmem_unuse(unsigned int type);

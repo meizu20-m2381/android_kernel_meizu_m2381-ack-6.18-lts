@@ -7500,6 +7500,14 @@ Kernel parameters
 			This parameter controls use of the Protected
 			Execution Facility on pSeries.
 
+	swap_write_batch=
+			[KNL] Combine sequential asynchronous block-backed swap
+			writes in reclaim into BIOs of up to 64 KiB.
+			Format: <bool>
+			Default: 1
+			Available at runtime as
+			/sys/module/kernel/parameters/swap_write_batch.
+
 	swiotlb=	[ARM,PPC,MIPS,X86,S390,EARLY]
 			Format: { <int> [,<int>] | force | noforce }
 			<int> -- Number of I/O TLB slabs

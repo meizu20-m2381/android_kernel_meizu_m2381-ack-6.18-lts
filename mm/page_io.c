@@ -25,6 +25,8 @@
 #include <linux/sched/task.h>
 #include <linux/delayacct.h>
 #include <linux/zswap.h>
+#include <linux/moduleparam.h>
+#include <linux/sizes.h>
 #include "swap.h"
 
 #undef CREATE_TRACE_POINTS
@@ -33,7 +35,7 @@
 
 static void __end_swap_bio_write(struct bio *bio)
 {
-	struct folio *folio = bio_first_folio_all(bio);
+	struct folio_iter fi;
 
 	if (bio->bi_status) {
 		/*
@@ -44,13 +46,17 @@ static void __end_swap_bio_write(struct bio *bio)
 		 *
 		 * Also clear PG_reclaim to avoid folio_rotate_reclaimable()
 		 */
-		folio_mark_dirty(folio);
 		pr_alert_ratelimited("Write-error on swap-device (%u:%u:%llu)\n",
 				     MAJOR(bio_dev(bio)), MINOR(bio_dev(bio)),
 				     (unsigned long long)bio->bi_iter.bi_sector);
-		folio_clear_reclaim(folio);
 	}
-	folio_end_writeback(folio);
+	bio_for_each_folio_all(fi, bio) {
+		if (bio->bi_status) {
+			folio_mark_dirty(fi.folio);
+			folio_clear_reclaim(fi.folio);
+		}
+		folio_end_writeback(fi.folio);
+	}
 }
 
 static void end_swap_bio_write(struct bio *bio)
@@ -241,7 +247,7 @@ static void swap_zeromap_folio_clear(struct folio *folio)
  * We may have stale swap cache pages in memory: notice
  * them here and get rid of the unnecessary final write.
  */
-int swap_writeout(struct folio *folio, struct swap_iocb **swap_plug)
+int swap_writeout(struct folio *folio, struct swap_write_plug *swap_plug)
 {
 	int ret = 0;
 
@@ -376,6 +382,8 @@ static void sio_write_complete(struct kiocb *iocb, long ret)
 	mempool_free(sio, sio_pool);
 }
 
+static void swap_write_unplug_fs(struct swap_iocb *sio);
+
 static void swap_writepage_fs(struct folio *folio, struct swap_iocb **swap_plug)
 {
 	struct swap_iocb *sio = swap_plug ? *swap_plug : NULL;
@@ -390,7 +398,7 @@ static void swap_writepage_fs(struct folio *folio, struct swap_iocb **swap_plug)
 	if (sio) {
 		if (sio->iocb.ki_filp != swap_file ||
 		    sio->iocb.ki_pos + sio->len != pos) {
-			swap_write_unplug(sio);
+			swap_write_unplug_fs(sio);
 			sio = NULL;
 		}
 	}
@@ -406,7 +414,7 @@ static void swap_writepage_fs(struct folio *folio, struct swap_iocb **swap_plug)
 	sio->len += folio_size(folio);
 	sio->pages += 1;
 	if (sio->pages == ARRAY_SIZE(sio->bvec) || !swap_plug) {
-		swap_write_unplug(sio);
+		swap_write_unplug_fs(sio);
 		sio = NULL;
 	}
 	if (swap_plug)
@@ -434,25 +442,68 @@ static void swap_writepage_bdev_sync(struct folio *folio,
 	__end_swap_bio_write(&bio);
 }
 
-static void swap_writepage_bdev_async(struct folio *folio,
-		struct swap_info_struct *sis)
+/* Bound the delay before submitting base pages, independent of folio order. */
+#define SWAP_WRITE_BATCH_BYTES		SZ_64K
+
+static bool swap_write_batch = true;
+core_param(swap_write_batch, swap_write_batch, bool, 0644);
+
+static void swap_write_unplug_bdev(struct swap_write_plug *plug)
 {
-	struct bio *bio;
+	struct bio *bio = plug->bio;
 
-	bio = bio_alloc(sis->bdev, 1, REQ_OP_WRITE | REQ_SWAP, GFP_NOIO);
-	bio->bi_iter.bi_sector = swap_folio_sector(folio);
-	bio->bi_end_io = end_swap_bio_write;
-	bio_add_folio_nofail(bio, folio, folio_size(folio), 0);
+	if (!bio)
+		return;
 
-	bio_associate_blkg_from_page(bio, folio);
+	plug->bio = NULL;
+	submit_bio(bio);
+}
+
+static void swap_writepage_bdev_async(struct folio *folio,
+		struct swap_info_struct *sis, struct swap_write_plug *plug)
+{
+	struct mem_cgroup *memcg = folio_memcg(folio);
+	sector_t sector = swap_folio_sector(folio);
+	size_t len = folio_size(folio);
+	struct bio *bio = plug ? plug->bio : NULL;
+	bool batch = plug && READ_ONCE(swap_write_batch) &&
+		     len < SWAP_WRITE_BATCH_BYTES;
+
+	if (bio && (!batch || bio->bi_bdev != sis->bdev ||
+		    bio_end_sector(bio) != sector || plug->memcg != memcg ||
+		    bio->bi_iter.bi_size + len > SWAP_WRITE_BATCH_BYTES ||
+		    !bio_add_folio(bio, folio, len, 0))) {
+		swap_write_unplug_bdev(plug);
+		bio = NULL;
+	}
+
+	if (!bio) {
+		unsigned int vecs = batch ? SWAP_WRITE_BATCH_BYTES / PAGE_SIZE : 1;
+
+		bio = bio_alloc(sis->bdev, vecs, REQ_OP_WRITE | REQ_SWAP, GFP_NOIO);
+		bio->bi_iter.bi_sector = sector;
+		bio->bi_end_io = end_swap_bio_write;
+		bio_add_folio_nofail(bio, folio, len, 0);
+		bio_associate_blkg_from_page(bio, folio);
+	}
+
 	count_swpout_vm_event(folio);
 	folio_start_writeback(folio);
 	trace_android_vh_shrink_folio_lock_owner_clear(folio);
 	folio_unlock(folio);
-	submit_bio(bio);
+
+	if (batch && bio->bi_iter.bi_size < SWAP_WRITE_BATCH_BYTES) {
+		/* Pending writeback holds the first folio and its memcg alive. */
+		plug->memcg = memcg;
+		plug->bio = bio;
+	} else {
+		if (plug)
+			plug->bio = NULL;
+		submit_bio(bio);
+	}
 }
 
-void __swap_writepage(struct folio *folio, struct swap_iocb **swap_plug)
+void __swap_writepage(struct folio *folio, struct swap_write_plug *plug)
 {
 	struct swap_info_struct *sis = __swap_entry_to_info(folio->swap);
 	unsigned long sis_flags = 0;
@@ -467,22 +518,28 @@ void __swap_writepage(struct folio *folio, struct swap_iocb **swap_plug)
 	 */
 	sis_flags = data_race(sis->flags);
 	trace_android_vh_swap_writepage(&sis_flags, &folio->page);
-	if (sis_flags & SWP_FS_OPS)
-		swap_writepage_fs(folio, swap_plug);
-	/*
-	 * ->flags can be updated non-atomicially (scan_swap_map_slots),
-	 * but that will never affect __SWP_WRITE_SYNCHRONOUS_IO, so the data_race
-	 * is safe.
-	 */
-	else if (sis_flags & __SWP_WRITE_SYNCHRONOUS_IO)
-		swap_writepage_bdev_sync(folio, sis);
-	else
-		swap_writepage_bdev_async(folio, sis);
+	if (sis_flags & SWP_FS_OPS) {
+		if (plug)
+			swap_write_unplug_bdev(plug);
+		swap_writepage_fs(folio, plug ? &plug->sio : NULL);
+	} else {
+		if (plug && plug->sio) {
+			swap_write_unplug_fs(plug->sio);
+			plug->sio = NULL;
+		}
+		if (sis_flags & __SWP_WRITE_SYNCHRONOUS_IO) {
+			if (plug)
+				swap_write_unplug_bdev(plug);
+			swap_writepage_bdev_sync(folio, sis);
+		} else {
+			swap_writepage_bdev_async(folio, sis, plug);
+		}
+	}
 
 	trace_android_vh_swap_writepage_end(&folio->page, swap_writepage_start);
 }
 
-void swap_write_unplug(struct swap_iocb *sio)
+static void swap_write_unplug_fs(struct swap_iocb *sio)
 {
 	struct iov_iter from;
 	struct address_space *mapping = sio->iocb.ki_filp->f_mapping;
@@ -492,6 +549,15 @@ void swap_write_unplug(struct swap_iocb *sio)
 	ret = mapping->a_ops->swap_rw(&sio->iocb, &from);
 	if (ret != -EIOCBQUEUED)
 		sio_write_complete(&sio->iocb, ret);
+}
+
+void swap_write_unplug(struct swap_write_plug *plug)
+{
+	swap_write_unplug_bdev(plug);
+	if (plug->sio) {
+		swap_write_unplug_fs(plug->sio);
+		plug->sio = NULL;
+	}
 }
 
 static void sio_read_complete(struct kiocb *iocb, long ret)

@@ -53,6 +53,12 @@ enum swap_cluster_flags {
 	CLUSTER_FLAG_MAX,
 };
 
+struct swap_write_plug {
+	struct swap_iocb *sio;
+	struct bio *bio;
+	struct mem_cgroup *memcg;
+};
+
 #ifdef CONFIG_SWAP
 #include <linux/swapops.h> /* for swp_offset */
 #include <linux/blk_types.h> /* for bio_end_io_t */
@@ -193,9 +199,9 @@ static inline void swap_read_unplug(struct swap_iocb *plug)
 	if (unlikely(plug))
 		__swap_read_unplug(plug);
 }
-void swap_write_unplug(struct swap_iocb *sio);
-int swap_writeout(struct folio *folio, struct swap_iocb **swap_plug);
-void __swap_writepage(struct folio *folio, struct swap_iocb **swap_plug);
+void swap_write_unplug(struct swap_write_plug *plug);
+int swap_writeout(struct folio *folio, struct swap_write_plug *swap_plug);
+void __swap_writepage(struct folio *folio, struct swap_write_plug *swap_plug);
 
 /* linux/mm/swap_state.c */
 extern struct address_space swap_space __read_mostly;
@@ -356,7 +362,7 @@ static inline struct swap_info_struct *__swap_entry_to_info(swp_entry_t entry)
 static inline void swap_read_folio(struct folio *folio, struct swap_iocb **plug)
 {
 }
-static inline void swap_write_unplug(struct swap_iocb *sio)
+static inline void swap_write_unplug(struct swap_write_plug *plug)
 {
 }
 
@@ -392,7 +398,7 @@ static inline void swap_update_readahead(struct folio *folio,
 }
 
 static inline int swap_writeout(struct folio *folio,
-		struct swap_iocb **swap_plug)
+		struct swap_write_plug *swap_plug)
 {
 	return 0;
 }

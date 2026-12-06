@@ -1610,7 +1610,7 @@ start_over:
  *
  * Move the folio from the page cache to the swap cache.
  */
-int shmem_writeout(struct folio *folio, struct swap_iocb **plug,
+int shmem_writeout(struct folio *folio, struct swap_write_plug *plug,
 		struct list_head *folio_list)
 {
 	struct address_space *mapping = folio->mapping;
