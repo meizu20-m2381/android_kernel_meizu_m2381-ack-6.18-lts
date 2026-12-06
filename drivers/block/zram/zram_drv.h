@@ -58,6 +58,7 @@ enum zram_pageflags {
 
 	ZRAM_COMP_PRIORITY_BIT1, /* First bit of comp priority index */
 	ZRAM_COMP_PRIORITY_BIT2, /* Second bit of comp priority index */
+	ZRAM_WB_PACKED, /* slot handle points to an object in a backing extent */
 
 	__NR_ZRAM_PAGEFLAGS,
 };
@@ -156,6 +157,8 @@ struct zram {
 #endif
 	bool wb_limit_enable;
 	bool compressed_wb;
+	bool packed_wb;
+	unsigned long bd_pack_next;
 	u32 wb_batch_size;
 	u64 bd_wb_limit;
 	struct block_device *bdev;

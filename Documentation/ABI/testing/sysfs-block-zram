@@ -171,3 +171,27 @@ Contact:	Richard Chang <richardycc@google.com>
 Description:
 		The writeback_compressed device atrribute toggles compressed
 		writeback feature.
+
+
+What:		/sys/block/zram<id>/compressed_writeback
+Date:		December 2026
+Contact:	linux-block@vger.kernel.org
+Description:
+		Read or set whether writeback preserves stored object bytes.
+		The default is on. A compressed object stays compressed, and
+		an incompressible object is written as its original page.
+		Set this boolean to 0 before disksize to write original pages.
+
+What:		/sys/block/zram<id>/packed_writeback
+Date:		December 2026
+Contact:	linux-block@vger.kernel.org
+Description:
+		Read or set whether writeback gathers contiguous backing blocks
+		into BIOs of up to 64 KiB. Set this boolean before disksize.
+		The default is off. This setting requires a backing device or
+		backing file and a system PAGE_SIZE smaller than 64 KiB.
+
+		With compressed_writeback enabled, each BIO can pack multiple
+		variable-size objects per backing page. With it disabled, BIOs
+		gather uncompressed pages. Backing usage and writeback limits
+		count physical backing pages, as measured in 4 KiB units.
