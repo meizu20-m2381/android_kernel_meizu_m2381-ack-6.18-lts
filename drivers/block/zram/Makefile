@@ -10,7 +10,7 @@ zram-$(CONFIG_ZRAM_BACKEND_DEFLATE)	+= backend_deflate.o
 zram-$(CONFIG_ZRAM_BACKEND_842)		+= backend_842.o
 zram-$(CONFIG_ZRAM_ANDROID_IOCTL)	+= zram_ioctl.o
 
-LZ4KD_CFLAGS := -I$(src)/lz4kd -Wno-missing-prototypes
+LZ4KD_CFLAGS := -O3 -I$(src)/lz4kd -Wno-missing-prototypes
 zram-$(CONFIG_ZRAM_BACKEND_LZ4KD)	+= backend_lz4kd.o lz4kd/lz4kd_encode.o lz4kd/lz4kd_decode.o
 CFLAGS_backend_lz4kd.o		+= $(LZ4KD_CFLAGS)
 CFLAGS_lz4kd/lz4kd_encode.o	+= $(LZ4KD_CFLAGS)
