@@ -653,7 +653,7 @@ store_grp_attr(adaptive_low_freq, 0U, 8000000U);
 show_attr(min_freq);
 show_attr(max_freq);
 show_attr(ipm_ceil);
-store_attr(ipm_ceil, 1U, 50000U);
+store_attr(ipm_ceil, 1U, 20000000U);
 show_attr(fe_stall_floor);
 store_attr(fe_stall_floor, 0U, 100U);
 show_attr(be_stall_floor);
@@ -1177,6 +1177,9 @@ static void memlat_update_work(struct work_struct *work)
 	struct dcvs_freq new_freq;
 	u32 max_freqs[MAX_MEMLAT_GRPS] = { 0 };
 
+	if (!memlat_data->sampling_enabled)
+		return;
+
 	/* aggregate mons to calculate max freq per memlat_group */
 	for (grp = 0; grp < MAX_MEMLAT_GRPS; grp++) {
 		memlat_grp = memlat_data->groups[grp];
@@ -1217,7 +1220,8 @@ static void memlat_update_work(struct work_struct *work)
 
 static enum hrtimer_restart memlat_hrtimer_handler(struct hrtimer *timer)
 {
-	calculate_sampling_stats();
+	if (memlat_data->sampling_enabled)
+		calculate_sampling_stats();
 	queue_work(memlat_data->memlat_wq, &memlat_data->work);
 
 	return HRTIMER_NORESTART;
@@ -1360,6 +1364,7 @@ static int get_mask_and_mpidr_from_pdev(struct platform_device *pdev,
 				break;
 			}
 		}
+		of_node_put(dev_phandle);
 		dev_phandle = of_parse_phandle(dev->of_node, "qcom,cpulist", i++);
 	}
 
@@ -1843,8 +1848,10 @@ static int memlat_grp_probe(struct platform_device *pdev)
 	ret = of_property_read_u32(of_node, "qcom,dcvs-hw-type", &hw_type);
 	if (ret < 0 || hw_type >= NUM_DCVS_HW_TYPES) {
 		dev_err(dev, "invalid dcvs hw_type=%d, ret=%d\n", hw_type, ret);
+		of_node_put(of_node);
 		return -EINVAL;
 	}
+	of_node_put(of_node);
 
 	memlat_grp = devm_kzalloc(dev, sizeof(*memlat_grp), GFP_KERNEL);
 	if (!memlat_grp)
@@ -1867,6 +1874,7 @@ static int memlat_grp_probe(struct platform_device *pdev)
 		if (ret < 0 || path_type >= NUM_DCVS_PATHS) {
 			dev_err(dev, "invalid dcvs path: %d, ret=%d\n",
 							path_type, ret);
+			of_node_put(of_node);
 			return -EINVAL;
 		}
 		if (path_type == DCVS_FAST_PATH)
@@ -1877,11 +1885,13 @@ static int memlat_grp_probe(struct platform_device *pdev)
 								path_type);
 		if (ret < 0) {
 			dev_err(dev, "qcom dcvs registration error: %d\n", ret);
+			of_node_put(of_node);
 			return ret;
 		}
 		memlat_grp->sampling_path_type = path_type;
 	} else
 		memlat_grp->sampling_path_type = NUM_DCVS_PATHS;
+	of_node_put(of_node);
 
 	of_node = of_parse_phandle(dev->of_node, "qcom,threadlat-path", 0);
 	if (of_node) {
@@ -1890,11 +1900,13 @@ static int memlat_grp_probe(struct platform_device *pdev)
 		if (ret < 0 || path_type >= NUM_DCVS_PATHS) {
 			dev_err(dev, "invalid dcvs path: %d, ret=%d\n",
 							path_type, ret);
+			of_node_put(of_node);
 			return -EINVAL;
 		}
 		memlat_grp->threadlat_path_type = path_type;
 	} else
 		memlat_grp->threadlat_path_type = NUM_DCVS_PATHS;
+	of_node_put(of_node);
 
 	if (path_type >= NUM_DCVS_PATHS) {
 		dev_err(dev, "error: no dcvs voting paths\n");
