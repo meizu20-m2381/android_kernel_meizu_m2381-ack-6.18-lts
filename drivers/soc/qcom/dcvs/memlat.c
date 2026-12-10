@@ -1258,14 +1258,18 @@ static const u64 HALF_TICK_NS = (NSEC_PER_SEC / HZ) >> 1;
 #define MEMLAT_UPDATE_DELAY (100 * NSEC_PER_USEC)
 static void memlat_jiffies_update_cb(void *unused, void *extra)
 {
-	ktime_t now = ktime_get();
-	s64 delta_ns = now - memlat_data->last_jiffy_ts + HALF_TICK_NS;
+	ktime_t now;
+	s64 delta_ns;
 
-	if (unlikely(!memlat_data->inited))
+	if (unlikely(!memlat_data->inited || !memlat_data->sampling_enabled))
 		return;
 
+	now = ktime_get();
+	delta_ns = now - memlat_data->last_jiffy_ts + HALF_TICK_NS;
+
 	if (delta_ns > ms_to_ktime(memlat_data->sample_ms)) {
-		hrtimer_start(&memlat_data->timer, MEMLAT_UPDATE_DELAY,
+		if (!hrtimer_active(&memlat_data->timer))
+			hrtimer_start(&memlat_data->timer, MEMLAT_UPDATE_DELAY,
 						HRTIMER_MODE_REL_PINNED);
 		memlat_data->last_jiffy_ts = now;
 	}
@@ -1335,24 +1339,35 @@ static struct qcom_pmu_notif_node memlat_idle_notif = {
 static void memlat_sched_tick_cb(void *unused, struct rq *rq)
 {
 	int ret, cpu = smp_processor_id();
-	struct cpu_stats *stats = per_cpu(sampling_stats, cpu);
-	ktime_t now = ktime_get();
-	s64 delta_ns;
+	struct cpu_stats *stats;
+	ktime_t now;
+	s64 delta_ns, sample_ns;
 	unsigned long flags;
 
-	if (unlikely(!memlat_data->inited))
+	if (unlikely(!memlat_data->inited || !memlat_data->sampling_enabled))
+		return;
+
+	stats = per_cpu(sampling_stats, cpu);
+	if (unlikely(!stats))
+		return;
+
+	now = ktime_get();
+	sample_ns = ms_to_ktime(memlat_data->sample_ms);
+	delta_ns = now - READ_ONCE(stats->last_sample_ts) + HALF_TICK_NS;
+	if (delta_ns < sample_ns)
 		return;
 
 	spin_lock_irqsave(&stats->ctrs_lock, flags);
 	delta_ns = now - stats->last_sample_ts + HALF_TICK_NS;
-	if (delta_ns < ms_to_ktime(memlat_data->sample_ms))
+	if (delta_ns < sample_ns)
 		goto out;
 	stats->sample_ts = now;
 	stats->idle_sample = false;
 	stats->raw_ctrs.num_evs = 0;
 	ret = qcom_pmu_read_all_local(&stats->raw_ctrs);
 	if (ret < 0 || stats->raw_ctrs.num_evs == 0) {
-		pr_err("error reading pmu counters on cpu%d: %d\n", cpu, ret);
+		pr_err_ratelimited("error reading pmu counters on cpu%d: %d\n",
+				   cpu, ret);
 		goto out;
 	}
 	process_raw_ctrs(stats);
