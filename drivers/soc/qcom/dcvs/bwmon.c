@@ -880,11 +880,15 @@ static void bwmon_jiffies_update_cb(void *unused, void *extra)
 	struct bw_hwmon *hw;
 	struct hwmon_node *node;
 	unsigned long flags;
-	ktime_t now = ktime_get();
+	ktime_t now;
 	s64 delta_ns;
 	bool sched_update = false, low_power_update = false;
 	int new_boost_state = -1;
 
+	if (list_empty_careful(&hwmon_list))
+		return;
+
+	now = ktime_get();
 	spin_lock_irqsave(&list_lock, flags);
 	list_for_each_entry(node, &hwmon_list, list) {
 		hw = node->hw;
@@ -905,8 +909,8 @@ static void bwmon_jiffies_update_cb(void *unused, void *extra)
 		delta_ns = now - hw->last_update_ts + HALF_TICK_NS;
 		if (delta_ns > ms_to_ktime(hw->node->window_ms) ||
 		    sched_update || low_power_update) {
-			queue_work(bwmon_wq, &hw->work);
-			hw->last_update_ts = now;
+			if (queue_work(bwmon_wq, &hw->work))
+				hw->last_update_ts = now;
 		}
 	}
 	spin_unlock_irqrestore(&list_lock, flags);
