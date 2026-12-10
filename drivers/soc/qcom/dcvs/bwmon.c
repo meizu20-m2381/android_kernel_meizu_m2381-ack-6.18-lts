@@ -589,7 +589,7 @@ static unsigned long get_bw_and_set_irq(struct hwmon_node *node,
 
 	spin_lock_irqsave(&sample_irq_lock, flags);
 
-	if (node->use_low_power_io_percent)
+	if (node->use_low_power_io_percent && node->low_power_io_percent)
 		io_percent = node->low_power_io_percent;
 
 	if (!hw->set_hw_events) {
@@ -811,7 +811,8 @@ static bool bwmon_update_cur_freq(struct hwmon_node *node)
 	primary_ib_mbps = KHZ_TO_MBPS(new_freq.ib, hw->dcvs_width);
 
 	if (new_freq.ib != node->cur_freqs[0].ib ||
-			new_freq.ab != node->cur_freqs[0].ab) {
+			new_freq.ab != node->cur_freqs[0].ab ||
+			(hw->second_vote_supported && node->cur_sched_boost)) {
 		node->cur_freqs[0].ib = new_freq.ib;
 		node->cur_freqs[0].ab = new_freq.ab;
 		if (hw->second_vote_supported) {
@@ -1037,6 +1038,7 @@ static int configure_hwmon_node(struct bw_hwmon *hwmon)
 	node->idle_length = 0;
 	node->idle_mbps = 400;
 	node->min_mbps = 500;
+	node->low_power_io_percent = 100;
 	node->ab_scale = 100;
 	node->max_freq_max_mbps = U32_MAX;
 	node->mbps_zones[0] = 0;
