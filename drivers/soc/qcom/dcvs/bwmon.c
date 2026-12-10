@@ -498,18 +498,6 @@ static int __bw_hwmon_sample_end(struct bw_hwmon *hwmon)
 		return __bw_hwmon_sw_sample_end(hwmon);
 }
 
-static int bw_hwmon_sample_end(struct bw_hwmon *hwmon)
-{
-	unsigned long flags;
-	int wake;
-
-	spin_lock_irqsave(&sample_irq_lock, flags);
-	wake = __bw_hwmon_sample_end(hwmon);
-	spin_unlock_irqrestore(&sample_irq_lock, flags);
-
-	return wake;
-}
-
 static unsigned long to_mbps_zone(struct hwmon_node *node, unsigned long mbps)
 {
 	int i;
