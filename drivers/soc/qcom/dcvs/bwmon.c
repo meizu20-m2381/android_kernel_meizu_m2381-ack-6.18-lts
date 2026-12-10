@@ -22,6 +22,8 @@
 #include <linux/log2.h>
 #include <linux/sizes.h>
 #include <linux/suspend.h>
+#include <linux/arch_topology.h>
+#include <linux/cpufreq.h>
 #include <soc/qcom/dcvs.h>
 #include <trace/hooks/sched.h>
 #include "bwmon.h"
@@ -273,6 +275,42 @@ static ssize_t show_second_vote_limit(struct kobject *kobj,
 
 	return scnprintf(buf, PAGE_SIZE, "%u\n", hw->second_vote_limit);
 }
+
+static ssize_t store_max_low_power_cluster_freqs(struct kobject *kobj,
+			struct attribute *attr, const char *buf,
+			size_t count)
+{
+	struct hwmon_node *node = to_hwmon_node(kobj);
+	int ret, numvals;
+	unsigned int i = 0, val;
+	char **strlist;
+
+	strlist = argv_split(GFP_KERNEL, buf, &numvals);
+	if (!strlist)
+		return -ENOMEM;
+	if (numvals != cpumask_weight(&node->hw->low_power_cluster_cpus)) {
+		dev_err(node->hw->dev, "invalid num of low power cpufreqs\n");
+		ret = -EINVAL;
+		goto out;
+	}
+	node->low_power_io_percent_enabled = true;
+	for (i = 0; i < numvals; i++) {
+		ret = kstrtouint(strlist[i], 10, &val);
+		if (ret < 0)
+			goto out;
+		node->max_low_power_cluster_freqs[i] = val;
+		/* if any value is 0, disable the feature */
+		if (!val) {
+			node->low_power_io_percent_enabled = false;
+			break;
+		}
+	}
+	ret = count;
+
+out:
+	argv_free(strlist);
+	return ret;
+}
 show_attr(min_freq);
 static BWMON_ATTR_RW(min_freq);
 show_attr(max_freq);
@@ -295,6 +333,11 @@ static BWMON_ATTR_RW(decay_rate);
 show_attr(io_percent);
 store_attr(io_percent, 1U, 400U);
 static BWMON_ATTR_RW(io_percent);
+show_attr(low_power_io_percent);
+store_attr(low_power_io_percent, 1U, 400U);
+static BWMON_ATTR_RW(low_power_io_percent);
+show_list_attr(max_low_power_cluster_freqs, MAX_LOW_POWER_CLUSTERS);
+static BWMON_ATTR_RW(max_low_power_cluster_freqs);
 show_attr(bw_step);
 store_attr(bw_step, 50U, 1000U);
 static BWMON_ATTR_RW(bw_step);
@@ -346,6 +389,8 @@ static struct attribute *bwmon_attrs[] = {
 	&guard_band_mbps.attr,
 	&decay_rate.attr,
 	&io_percent.attr,
+	&low_power_io_percent.attr,
+	&max_low_power_cluster_freqs.attr,
 	&bw_step.attr,
 	&sample_ms.attr,
 	&up_scale.attr,
@@ -530,6 +575,9 @@ static unsigned long get_bw_and_set_irq(struct hwmon_node *node,
 	unsigned int ms = 0;
 
 	spin_lock_irqsave(&sample_irq_lock, flags);
+
+	if (node->use_low_power_io_percent)
+		io_percent = node->low_power_io_percent;
 
 	if (!hw->set_hw_events) {
 		ts = ktime_get();
@@ -766,6 +814,34 @@ static bool bwmon_update_cur_freq(struct hwmon_node *node)
 	return false;
 }
 
+static bool should_trigger_low_power_update(struct hwmon_node *node)
+{
+	struct bw_hwmon *hw = node->hw;
+	struct cpufreq_policy *policy;
+	u32 cur_cpufreq;
+	bool ret = false, next_use_low_power_io_percent = true;
+	int cpu, i = 0;
+
+	for_each_cpu(cpu, &hw->low_power_cluster_cpus) {
+		policy = cpufreq_cpu_get_raw(cpu);
+		if (!policy) {
+			next_use_low_power_io_percent = false;
+			break;
+		}
+		cur_cpufreq = policy->cur;
+		if (cur_cpufreq > node->max_low_power_cluster_freqs[i]) {
+			next_use_low_power_io_percent = false;
+			break;
+		}
+		i++;
+	}
+	if (next_use_low_power_io_percent != node->use_low_power_io_percent)
+		ret = true;
+	node->use_low_power_io_percent = next_use_low_power_io_percent;
+
+	return ret;
+}
+
 static const u64 HALF_TICK_NS = (NSEC_PER_SEC / HZ) >> 1;
 static void bwmon_jiffies_update_cb(void *unused, void *extra)
 {
@@ -774,14 +850,20 @@ static void bwmon_jiffies_update_cb(void *unused, void *extra)
 	unsigned long flags;
 	ktime_t now = ktime_get();
 	s64 delta_ns;
+	bool low_power_update = false;
 
 	spin_lock_irqsave(&list_lock, flags);
 	list_for_each_entry(node, &hwmon_list, list) {
 		hw = node->hw;
 		if (!hw->is_active)
 			continue;
+		if (node->low_power_io_percent_enabled)
+			low_power_update = should_trigger_low_power_update(node);
+		else
+			node->use_low_power_io_percent = false;
 		delta_ns = now - hw->last_update_ts + HALF_TICK_NS;
-		if (delta_ns > ms_to_ktime(hw->node->window_ms)) {
+		if (delta_ns > ms_to_ktime(hw->node->window_ms) ||
+		    low_power_update) {
 			queue_work(bwmon_wq, &hw->work);
 			hw->last_update_ts = now;
 		}
@@ -2010,6 +2092,17 @@ static int qcom_bwmon_driver_probe(struct platform_device *pdev)
 		m->hw.second_vote_limit = get_dst_from_map(&m->hw, U32_MAX);
 
 
+	{
+		int cpu, cluster = -1;
+		for_each_possible_cpu(cpu) {
+			struct cpu_topology *cpu_topo = &cpu_topology[cpu];
+			if (cpu_topo->cluster_id == cluster)
+				continue;
+			if (cpumask_weight(&m->hw.low_power_cluster_cpus) < MAX_LOW_POWER_CLUSTERS)
+				cpumask_set_cpu(cpu, &m->hw.low_power_cluster_cpus);
+			cluster = cpu_topo->cluster_id;
+		}
+	}
 	m->hw.is_active = false;
 	mutex_lock(&bwmon_lock);
 	if (!bwmon_wq) {
