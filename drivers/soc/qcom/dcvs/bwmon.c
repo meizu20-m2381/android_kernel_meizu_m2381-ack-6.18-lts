@@ -331,6 +331,9 @@ static BWMON_ATTR_RW(min_mbps);
 show_attr(ab_scale);
 store_attr(ab_scale, 0U, 200U);
 static BWMON_ATTR_RW(ab_scale);
+show_attr(max_freq_max_mbps);
+store_attr(max_freq_max_mbps, 0U, U32_MAX);
+static BWMON_ATTR_RW(max_freq_max_mbps);
 show_list_attr(mbps_zones, NUM_MBPS_ZONES);
 store_list_attr(mbps_zones, NUM_MBPS_ZONES, 0U, UINT_MAX);
 static BWMON_ATTR_RW(mbps_zones);
@@ -359,6 +362,7 @@ static struct attribute *bwmon_attrs[] = {
 	&mbps_zones.attr,
 	&throttle_adj.attr,
 	&second_vote_limit.attr,
+	&max_freq_max_mbps.attr,
 	NULL,
 };
 
@@ -663,6 +667,7 @@ static unsigned long get_bw_and_set_irq(struct hwmon_node *node,
 
 	node->wake = 0;
 	node->prev_req = req_mbps;
+	node->bypass_max_freq = (meas_mbps > node->max_freq_max_mbps);
 
 	spin_unlock_irqrestore(&sample_irq_lock, flags);
 
@@ -733,7 +738,10 @@ static bool bwmon_update_cur_freq(struct hwmon_node *node)
 	new_freq.ab = MBPS_TO_KHZ(new_freq.ab, hw->dcvs_width);
 	new_freq.ib = MBPS_TO_KHZ(new_freq.ib, hw->dcvs_width);
 	new_freq.ib = max(new_freq.ib, node->min_freq);
-	new_freq.ib = min(new_freq.ib, node->max_freq);
+	if (node->bypass_max_freq)
+		new_freq.ib = min(new_freq.ib, node->hw_max_freq);
+	else
+		new_freq.ib = min(new_freq.ib, node->max_freq);
 	primary_mbps = KHZ_TO_MBPS(new_freq.ib, hw->dcvs_width);
 
 	if (new_freq.ib != node->cur_freqs[0].ib ||
@@ -903,6 +911,7 @@ static int configure_hwmon_node(struct bw_hwmon *hwmon)
 	node->idle_mbps = 400;
 	node->min_mbps = 500;
 	node->ab_scale = 100;
+	node->max_freq_max_mbps = U32_MAX;
 	node->mbps_zones[0] = 0;
 	node->hw = hwmon;
 
