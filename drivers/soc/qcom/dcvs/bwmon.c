@@ -374,6 +374,9 @@ static BWMON_ATTR_RW(min_mbps);
 show_attr(ab_scale);
 store_attr(ab_scale, 0U, 200U);
 static BWMON_ATTR_RW(ab_scale);
+show_attr(second_ab_scale);
+store_attr(second_ab_scale, 0U, 200U);
+static BWMON_ATTR_RW(second_ab_scale);
 show_attr(max_freq_max_mbps);
 store_attr(max_freq_max_mbps, 0U, U32_MAX);
 static BWMON_ATTR_RW(max_freq_max_mbps);
@@ -404,6 +407,7 @@ static struct attribute *bwmon_attrs[] = {
 	&idle_mbps.attr,
 	&min_mbps.attr,
 	&ab_scale.attr,
+	&second_ab_scale.attr,
 	&mbps_zones.attr,
 	&throttle_adj.attr,
 	&second_vote_limit.attr,
@@ -778,11 +782,13 @@ static bool bwmon_update_cur_freq(struct hwmon_node *node)
 {
 	struct bw_hwmon *hw = node->hw;
 	struct dcvs_freq new_freq;
-	u32 primary_mbps;
+	u32 primary_ib_mbps, primary_ab_mbps;
+	bool ret = false;
 
 	get_bw_and_set_irq(node, &new_freq);
 
 	/* first convert freq from mbps to khz */
+	primary_ab_mbps = new_freq.ab;
 	new_freq.ab = MBPS_TO_KHZ(new_freq.ab, hw->dcvs_width);
 	new_freq.ib = MBPS_TO_KHZ(new_freq.ib, hw->dcvs_width);
 	new_freq.ib = max(new_freq.ib, node->min_freq);
@@ -790,7 +796,7 @@ static bool bwmon_update_cur_freq(struct hwmon_node *node)
 		new_freq.ib = min(new_freq.ib, node->hw_max_freq);
 	else
 		new_freq.ib = min(new_freq.ib, node->max_freq);
-	primary_mbps = KHZ_TO_MBPS(new_freq.ib, hw->dcvs_width);
+	primary_ib_mbps = KHZ_TO_MBPS(new_freq.ib, hw->dcvs_width);
 
 	if (new_freq.ib != node->cur_freqs[0].ib ||
 			new_freq.ab != node->cur_freqs[0].ab) {
@@ -801,17 +807,30 @@ static bool bwmon_update_cur_freq(struct hwmon_node *node)
 				node->cur_freqs[1].ib = get_dst_from_map(hw,
 								new_freq.ib);
 			else if (hw->second_dcvs_width)
-				node->cur_freqs[1].ib = MBPS_TO_KHZ(primary_mbps,
+				node->cur_freqs[1].ib = MBPS_TO_KHZ(primary_ib_mbps,
 							hw->second_dcvs_width);
 			else
 				node->cur_freqs[1].ib = 0;
 			node->cur_freqs[1].ib = min(node->cur_freqs[1].ib,
 							hw->second_vote_limit);
+			if (hw->second_dcvs_width)
+				node->cur_freqs[1].ab = MBPS_TO_KHZ(primary_ab_mbps,
+							hw->second_dcvs_width);
+			else
+				node->cur_freqs[1].ab = 0;
+			node->cur_freqs[1].ab = mult_frac(node->cur_freqs[1].ab,
+							node->second_ab_scale, 100);
 		}
-		return true;
+		ret = true;
 	}
 
-	return false;
+	if (hw->second_vote_supported)
+		trace_bw_hwmon_update(hw->second_dev_name,
+				KHZ_TO_MBPS(node->cur_freqs[1].ab, hw->second_dcvs_width),
+				KHZ_TO_MBPS(node->cur_freqs[1].ib, hw->second_dcvs_width),
+				0, 0);
+
+	return ret;
 }
 
 static bool should_trigger_low_power_update(struct hwmon_node *node)
@@ -2040,15 +2059,17 @@ static int qcom_bwmon_driver_probe(struct platform_device *pdev)
 				return -EINVAL;
 			}
 		}
-		if (!m->hw.second_map) {
-			ret = of_property_read_u32(tmp_of_node, "qcom,bus-width",
-						&m->hw.second_dcvs_width);
-			if (ret < 0 || !m->hw.second_dcvs_width) {
+		ret = of_property_read_u32(tmp_of_node, "qcom,bus-width",
+					&m->hw.second_dcvs_width);
+		if (ret < 0 || !m->hw.second_dcvs_width) {
+			if (!m->hw.second_map) {
 				dev_err(dev, "invalid sec hw width=%d, ret=%d\n",
-						m->hw.second_dcvs_width, ret);
+					m->hw.second_dcvs_width, ret);
 				return -EINVAL;
 			}
 		}
+		snprintf(m->hw.second_dev_name, MAX_NAME_SIZE + 1, "%s_hw-%d",
+						dev_name(dev), second_hw);
 		m->hw.second_vote_supported = true;
 	}
 
