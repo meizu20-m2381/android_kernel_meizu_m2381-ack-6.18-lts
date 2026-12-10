@@ -209,31 +209,39 @@ static int populate_percpu_offsets(struct device *dev, u32 **cpu_offsets)
 	int ret, len;
 	struct device_node *of_node = dev->of_node;
 
-	if (of_parse_phandle(of_node, PERCPU_OFFSETS, 0))
-		of_node = of_parse_phandle(of_node, PERCPU_OFFSETS, 0);
+	of_node = of_parse_phandle(of_node, PERCPU_OFFSETS, 0);
+	if (!of_node)
+		of_node = dev->of_node;
 
 	if (!of_find_property(of_node, PERCPU_OFFSETS, &len)) {
 		dev_err(dev, "Unable to find percpu offsets prop!\n");
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out;
 	}
 	len /= sizeof(**cpu_offsets);
 	if (len != num_possible_cpus()) {
 		dev_err(dev, "Invalid percpu offsets table len=%d\n", len);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out;
 	}
 
 	*cpu_offsets = devm_kzalloc(dev, len * sizeof(**cpu_offsets),
 								GFP_KERNEL);
-	if (!*cpu_offsets)
-		return -ENOMEM;
+	if (!*cpu_offsets) {
+		ret = -ENOMEM;
+		goto out;
+	}
 
 	ret = of_property_read_u32_array(of_node, PERCPU_OFFSETS, *cpu_offsets,
 									len);
 	if (ret < 0) {
 		dev_err(dev, "Error reading percpu offsets from DT: %d\n", ret);
-		return ret;
+		goto out;
 	}
 
+out:
+	if (of_node != dev->of_node)
+		of_node_put(of_node);
 	return ret;
 }
 
