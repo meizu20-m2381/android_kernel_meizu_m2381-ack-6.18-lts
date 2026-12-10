@@ -88,7 +88,7 @@ static ssize_t show_##name(struct kobject *kobj,			\
 	struct hwmon_node *node = to_hwmon_node(kobj);			\
 	unsigned int i, cnt = 0;					\
 									\
-	for (i = 0; i < n && node->name[i]; i++)			\
+	for (i = 0; i < n && (i == 0 || node->name[i]); i++)		\
 		cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt, "%u ",	\
 							node->name[i]);	\
 	cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt, "\n");		\
@@ -323,10 +323,10 @@ show_attr(idle_length);
 store_attr(idle_length, 0U, 90U);
 static BWMON_ATTR_RW(idle_length);
 show_attr(idle_mbps);
-store_attr(idle_mbps, 0U, 2000U);
+store_attr(idle_mbps, 0U, 10000U);
 static BWMON_ATTR_RW(idle_mbps);
 show_attr(ab_scale);
-store_attr(ab_scale, 0U, 100U);
+store_attr(ab_scale, 0U, 200U);
 static BWMON_ATTR_RW(ab_scale);
 show_list_attr(mbps_zones, NUM_MBPS_ZONES);
 store_list_attr(mbps_zones, NUM_MBPS_ZONES, 0U, UINT_MAX);
@@ -1581,12 +1581,25 @@ static irqreturn_t
 __bwmon_intr_handler(int irq, void *dev, enum mon_reg_type type)
 {
 	struct bwmon *m = dev;
+	unsigned long flags;
+	u32 intr_status;
+	int wake;
 
-	m->intr_status = mon_irq_status(m, type);
-	if (!m->intr_status)
+	intr_status = mon_irq_status(m, type);
+	if (!intr_status)
 		return IRQ_NONE;
 
-	if (bw_hwmon_sample_end(&m->hw) > 0)
+	/*
+	 * Assign m->intr_status inside sample_irq_lock to prevent a data
+	 * race with get_zone(), which reads m->intr_status while holding
+	 * the same lock from the workqueue path.
+	 */
+	spin_lock_irqsave(&sample_irq_lock, flags);
+	m->intr_status = intr_status;
+	wake = __bw_hwmon_sample_end(&m->hw);
+	spin_unlock_irqrestore(&sample_irq_lock, flags);
+
+	if (wake > 0)
 		return IRQ_WAKE_THREAD;
 
 	return IRQ_HANDLED;
@@ -1796,6 +1809,7 @@ static int qcom_bwmon_driver_probe(struct platform_device *pdev)
 	struct resource *res;
 	struct bwmon *m;
 	struct hwmon_node *node;
+	unsigned long flags;
 	int ret;
 	u32 data, count_unit;
 	u32 dcvs_hw = NUM_DCVS_PATHS, second_hw = NUM_DCVS_PATHS;
@@ -1906,6 +1920,7 @@ static int qcom_bwmon_driver_probe(struct platform_device *pdev)
 	ret = of_property_read_u32(of_node, "qcom,dcvs-hw-type", &dcvs_hw);
 	if (ret < 0 || dcvs_hw >= NUM_DCVS_HW_TYPES) {
 		dev_err(dev, "invalid dcvs_hw=%d, ret=%d\n", dcvs_hw, ret);
+		of_node_put(of_node);
 		return -EINVAL;
 	}
 	m->hw.dcvs_hw = dcvs_hw;
@@ -1914,9 +1929,11 @@ static int qcom_bwmon_driver_probe(struct platform_device *pdev)
 	if (ret < 0 || !m->hw.dcvs_width) {
 		dev_err(dev, "invalid hw width=%d, ret=%d\n",
 							m->hw.dcvs_width, ret);
+		of_node_put(of_node);
 		return -EINVAL;
 	}
 	m->hw.dcvs_path = DCVS_SLOW_PATH;
+	of_node_put(of_node);
 
 	of_node = of_parse_phandle(dev->of_node, "qcom,second-vote", 0);
 	if (of_node) {
@@ -2033,6 +2050,10 @@ static int qcom_bwmon_driver_probe(struct platform_device *pdev)
 
 err_sysfs:
 	stop_monitor(&m->hw);
+	unregister_pm_notifier(&m->hw.pm_nb);
+	spin_lock_irqsave(&list_lock, flags);
+	list_del(&node->list);
+	spin_unlock_irqrestore(&list_lock, flags);
 	return ret;
 }
 
