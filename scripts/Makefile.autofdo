@@ -21,7 +21,9 @@ ifdef CLANG_AUTOFDO_PROFILE
   CFLAGS_AUTOFDO_CLANG += -fsplit-machine-functions
   CFLAGS_AUTOFDO_CLANG += $(if $(call clang-min-version,210000),-fno-sample-profile-use-profi)
   ifdef CONFIG_RUST
-    rust-sample-profile := $(call rustc-option,-Zprofile-sample-use=$(CLANG_AUTOFDO_PROFILE))
+    # Probe the option alone so target-specific kernel flags do not mask support.
+    rust-sample-profile := $(or $(call __rustc-option,$(RUSTC),,-Cprofile-sample-use=$(CLANG_AUTOFDO_PROFILE)),\
+                                $(call __rustc-option,$(RUSTC),,-Zprofile-sample-use=$(CLANG_AUTOFDO_PROFILE)))
     ifneq ($(rust-sample-profile),)
       RUSTFLAGS_AUTOFDO_CLANG += $(rust-sample-profile) -Zfunction-sections=y
       RUSTFLAGS_AUTOFDO_CLANG += -Cllvm-args=-split-machine-functions
