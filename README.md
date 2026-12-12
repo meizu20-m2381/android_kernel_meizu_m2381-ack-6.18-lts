@@ -31,7 +31,7 @@ Self-built Android Common Kernel tracking upstream AOSP `android17-6.18-lts` for
 
 ## Building
 
-Use Android Clang/LLD r614150. The device build uses ThinLTO, the embedded
+Use Android Clang/LLD r639965 and Rust 1.100.0. The device build uses ThinLTO, the embedded
 ARM64 MLGO model, and the bundled M2381 ETE AutoFDO profile (`gki/aarch64/afdo/m2381-kernel.afdo`).
 
 ```bash
