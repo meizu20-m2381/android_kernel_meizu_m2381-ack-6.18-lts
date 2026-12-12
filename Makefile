@@ -1062,7 +1062,8 @@ CC_FLAGS_LTO	+= -fvisibility=default
 endif
 
 # Limit inlining across translation units to reduce binary size
-KBUILD_LDFLAGS += -mllvm -import-instr-limit=5
+THINLTO_IMPORT_LIMIT ?= 5
+KBUILD_LDFLAGS += -mllvm -import-instr-limit=$(THINLTO_IMPORT_LIMIT)
 endif
 
 ifdef CONFIG_LTO

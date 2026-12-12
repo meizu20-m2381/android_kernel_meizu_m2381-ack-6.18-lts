@@ -167,7 +167,13 @@ c_flags        = -Wp,-MMD,$(depfile) $(NOSTDINC_FLAGS) $(LINUXINCLUDE)     \
 		 $(_c_flags) $(modkern_cflags)                           \
 		 $(basename_flags) $(modname_flags)
 
-rust_flags     = $(_rust_flags) $(modkern_rustflags) @$(objtree)/include/generated/rustc_cfg
+ifdef CONFIG_RUST_LTO_CLANG_THIN
+# Libraries with objcopy fixups require native ELF objects.
+rust_lto_flags = $(if $(rustc_objcopy),$(_rust_flags),$(filter-out -Clto=n -Cembed-bitcode=n,$(_rust_flags)) -Clinker-plugin-lto)
+else
+rust_lto_flags = $(_rust_flags)
+endif
+rust_flags     = $(rust_lto_flags) $(modkern_rustflags) @$(objtree)/include/generated/rustc_cfg
 
 a_flags        = -Wp,-MMD,$(depfile) $(NOSTDINC_FLAGS) $(LINUXINCLUDE)     \
 		 $(_a_flags) $(modkern_aflags) $(modname_flags)

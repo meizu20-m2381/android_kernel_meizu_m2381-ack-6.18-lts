@@ -20,6 +20,17 @@ $(obj)/target.json: scripts/generate_rust_target include/config/auto.conf FORCE
 	$(call filechk,rust_target)
 endif
 
+ifdef CONFIG_RUST_LTO_CLANG_THIN
+# Match Clang's IR triple without changing the bare-metal soft-float ABI.
+always-y += target.json
+filechk_rust_lto_target = $(RUSTC) -Zunstable-options --print target-spec-json \
+	--target=aarch64-unknown-none-softfloat | \
+	sed 's/"llvm-target": "aarch64-unknown-none"/"llvm-target": "aarch64-unknown-linux-gnu"/'
+
+$(obj)/target.json: FORCE
+	$(call filechk,rust_lto_target)
+endif
+
 hostprogs += generate_rust_target
 generate_rust_target-rust := y
 rustdoc_test_builder-rust := y

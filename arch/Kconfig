@@ -866,6 +866,18 @@ config LTO_CLANG_THIN
 	  If unsure, say Y.
 endchoice
 
+config RUST_LTO_CLANG_THIN
+	bool "Rust linker-plugin ThinLTO (EXPERIMENTAL)"
+	depends on RUST && LTO_CLANG_THIN && LD_IS_LLD
+	depends on !RUST_INLINE_HELPERS && !MODVERSIONS && ARM64 && !CPU_BIG_ENDIAN
+	depends on RUSTC_VERSION >= 108500
+	help
+	  Let LLD optimize Rust and C together. This requires a linker
+	  that understands bitcode produced by the Rust LLVM backend.
+	  Keep core and compiler_builtins native for ELF symbol rewriting.
+
+	  If unsure, say N.
+
 config AUTOFDO_CLANG
 	bool "Enable Clang's AutoFDO build (EXPERIMENTAL)"
 	depends on CC_IS_CLANG && CLANG_VERSION >= 170000
