@@ -17,7 +17,7 @@ Self-built Android Common Kernel tracking upstream AOSP `android17-6.18-lts` for
   - Kernel `lib/lz4` updated to **1.11.1** (with `LZ4_WILDCOPY64` disabled for EROFS in-place decompression safety) and `lib/zstd` updated to **1.6.0**.
   - Added `lz4kd` (`CONFIG_ZRAM_BACKEND_LZ4KD=y`) and a dedicated 4 KiB-only `zstd4k` page engine (`CONFIG_ZRAM_BACKEND_ZSTD4K=y`), with `lz4` -> `lz4kd` and `zstd` -> `zstd4k` algorithm redirection (`lz4-force` / `zstd-force` escape hatches).
 - **Compiler, AutoFDO & Performance Tuning (`arch/arm64/configs/m2381_lts.config`)**:
-  - Clang ThinLTO (`CONFIG_LTO_CLANG_THIN=y`), native ELF Rust `ashmem`, full eBPF/BTF (`CONFIG_DEBUG_INFO_BTF=y`), MLGO (`arm64-mixed`), and AutoFDO (`CONFIG_AUTOFDO_CLANG=y`) using the device-recorded ETE profile `gki/aarch64/afdo/m2381-kernel.afdo`. (`CONFIG_GENDWARFKSYMS` is dropped as incompatible with LTO.)
+  - Clang ThinLTO (`CONFIG_LTO_CLANG_THIN=y`), Rust `ashmem` via linker-plugin ThinLTO (`CONFIG_RUST_LTO_CLANG_THIN=y`), full eBPF/BTF (`CONFIG_DEBUG_INFO_BTF=y`), MLGO (`arm64-mixed`), and AutoFDO (`CONFIG_AUTOFDO_CLANG=y`) using the device-recorded ETE profile `gki/aarch64/afdo/m2381-kernel.afdo`. (`CONFIG_GENDWARFKSYMS` is dropped as incompatible with LTO.)
   - Verified Tier-1 tuning defaults (`INIT_ON_ALLOC_DEFAULT_ON`, `SHUFFLE_PAGE_ALLOCATOR`, and `MITIGATE_SPECTRE_BRANCH_HISTORY` off; `HARDENED_USERCOPY_DEFAULT_ON`, `RANDOMIZE_KSTACK_OFFSET_DEFAULT`, and `KFENCE_SAMPLE_INTERVAL=0` disabled by default while preserving ABI).
 - **Module Compatibility & Platform Fixes**:
   - Full symbol export (`CONFIG_TRIM_UNUSED_KSYMS=n`, `CONFIG_MODVERSIONS=n`), relaxed `same_magic()` in `kernel/module/internal.h` for cross-`6.18.*` module loading, and module signature enforcement disabled (`MODULE_SIG_ALL` / `MODULE_SIG_PROTECT` off).
@@ -36,7 +36,11 @@ ARM64 MLGO model, and the bundled M2381 ETE AutoFDO profile (`gki/aarch64/afdo/m
 
 ```bash
 export ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu-
+export KCFLAGS=-mtune=cortex-a715 KRUSTFLAGS=-Ztune-cpu=cortex-a715
+export THINLTO_IMPORT_LIMIT=20
 make O=out gki_defconfig m2381_lts.config
+scripts/config --file out/.config -m CFG80211 -d ANDROID_BINDER_IPC_RUST
+make O=out olddefconfig
 make O=out -j$(nproc) Image \
   CLANG_MLGO_INLINER_MODEL=arm64-mixed \
   'RUSTFLAGS_ashmem.o=-A unreachable_code'
