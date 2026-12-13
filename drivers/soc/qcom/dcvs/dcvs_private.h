@@ -18,6 +18,7 @@ struct dcvs_path {
 	enum dcvs_path_type	type;
 	struct dcvs_hw		*hw;
 	struct dcvs_freq	cur_freq;
+	u32			requested_ib;
 	u32			*percpu_cur_freqs;
 	struct list_head	voter_list;
 	u32			num_voters;
@@ -38,6 +39,7 @@ struct dcvs_hw {
 	u32			hw_min_freq;
 	u32			hw_max_freq;
 	u32			boost_freq;
+	u32			hard_max_freq;
 	struct dcvs_path	*dcvs_paths[NUM_DCVS_PATHS];
 	u32			num_paths;
 	u32			num_inited_paths;

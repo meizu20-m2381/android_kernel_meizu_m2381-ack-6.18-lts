@@ -109,49 +109,133 @@ static ssize_t store_##name(struct kobject *kobj,			\
 	return count;							\
 }									\
 
-static ssize_t store_boost_freq(struct kobject *kobj,
-			struct attribute *attr, const char *buf,
-			size_t count)
+/* The slow path mutex serializes sysfs changes with aggregate updates. */
+static int commit_slow_vote(struct dcvs_path *path, struct dcvs_freq *vote,
+			    u32 cap)
 {
-	int ret;
-	unsigned int val;
-	struct dcvs_hw *hw = to_dcvs_hw(kobj);
-	struct dcvs_path *path;
+	vote->ib = get_target_freq(path, vote->ib);
+	if (cap) {
+		vote->ib = min(vote->ib, cap);
+		vote->ab = min(vote->ab, cap);
+	}
+	if (vote->ib == path->cur_freq.ib && vote->ab == path->cur_freq.ab)
+		return 0;
+
+	return path->commit_dcvs_freqs(path, vote, 1);
+}
+
+static int replay_slow_vote(struct dcvs_path *path, u32 cap)
+{
+	struct dcvs_freq vote = { .hw_type = path->hw->type };
 	struct dcvs_voter *voter;
-	struct dcvs_freq new_freq;
+
+	list_for_each_entry(voter, &path->voter_list, node) {
+		vote.ib = max(vote.ib, voter->freq.ib);
+		vote.ab += voter->freq.ab;
+	}
+	return commit_slow_vote(path, &vote, cap);
+}
+
+static ssize_t store_boost_freq(struct kobject *kobj, struct attribute *attr,
+				const char *buf, size_t count)
+{
+	struct dcvs_hw *hw = to_dcvs_hw(kobj);
+	struct dcvs_path *path = hw->dcvs_paths[DCVS_SLOW_PATH];
+	u32 val, old;
+	int ret;
 
 	ret = kstrtouint(buf, 10, &val);
-	if (ret < 0)
+	if (ret)
 		return ret;
 	if (val > hw->hw_max_freq)
 		return -EINVAL;
-	/* boost_freq only supported on hw with slow path */
-	path = hw->dcvs_paths[DCVS_SLOW_PATH];
 	if (!path)
 		return -EPERM;
 
-	val = max(val, hw->hw_min_freq);
-	hw->boost_freq = val;
-
-	/* must re-aggregate votes to get new freq after boost update */
 	mutex_lock(&path->voter_lock);
-	new_freq.ib = new_freq.ab = 0;
-	new_freq.hw_type = hw->type;
-	list_for_each_entry(voter, &path->voter_list, node) {
-		new_freq.ib = max(voter->freq.ib, new_freq.ib);
-		new_freq.ab += voter->freq.ab;
-	}
-	new_freq.ib = get_target_freq(path, new_freq.ib);
-	if (new_freq.ib != path->cur_freq.ib) {
-		ret = path->commit_dcvs_freqs(path, &new_freq, 1);
-		if (ret < 0)
-			pr_err("Error setting boost freq: %d\n", ret);
-	}
-	mutex_unlock(&path->voter_lock);
-
+	old = hw->boost_freq;
+	hw->boost_freq = max(val, hw->hw_min_freq);
+	ret = replay_slow_vote(path, hw->hard_max_freq);
+	if (ret < 0)
+		hw->boost_freq = old;
 	trace_qcom_dcvs_boost(hw->type, path->type, hw->boost_freq,
-				new_freq.ib, new_freq.ab);
+			      path->cur_freq.ib, path->cur_freq.ab);
+	mutex_unlock(&path->voter_lock);
+	if (ret < 0)
+		return ret;
+	return count;
+}
 
+/* Keep the uncapped fast request so lifting a cap takes effect immediately. */
+static int set_vote_cap(struct dcvs_hw *hw, u32 cap)
+{
+	struct dcvs_path *slow = hw->dcvs_paths[DCVS_SLOW_PATH];
+	struct dcvs_path *fast = hw->dcvs_paths[DCVS_FAST_PATH];
+	struct dcvs_freq votes[NUM_DCVS_HW_TYPES] = {};
+	unsigned long flags;
+	u32 ib;
+	int ret;
+
+	if (!slow || hw->dcvs_paths[DCVS_PERCPU_PATH])
+		return -EOPNOTSUPP;
+
+	mutex_lock(&slow->voter_lock);
+	ret = replay_slow_vote(slow, cap);
+	if (ret < 0)
+		goto out;
+
+	spin_lock_irqsave(&fast_vote_lock, flags);
+	if (fast && fast->requested_ib) {
+		ib = fast->requested_ib;
+		if (cap)
+			ib = min(ib, cap);
+		if (ib != fast->cur_freq.ib) {
+			votes[hw->type].ib = ib;
+			votes[hw->type].hw_type = hw->type;
+			ret = fast->commit_dcvs_freqs(fast, votes, BIT(hw->type));
+		}
+	}
+	if (ret >= 0)
+		WRITE_ONCE(hw->hard_max_freq, cap);
+	spin_unlock_irqrestore(&fast_vote_lock, flags);
+
+	if (ret < 0 && replay_slow_vote(slow, hw->hard_max_freq) < 0)
+		dev_err(hw->dev, "failed to restore slow vote after fast path error\n");
+out:
+	mutex_unlock(&slow->voter_lock);
+	return ret;
+}
+
+static ssize_t show_hard_max_freq(struct kobject *kobj, struct attribute *attr,
+				  char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(to_dcvs_hw(kobj)->hard_max_freq));
+}
+
+static ssize_t store_hard_max_freq(struct kobject *kobj, struct attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct dcvs_hw *hw = to_dcvs_hw(kobj);
+	u32 cap, i;
+	int ret;
+
+	/* Pair with path probe publishing the fully initialized path array. */
+	if (!dcvs_data || !smp_load_acquire(&dcvs_data->inited))
+		return -EAGAIN;
+	ret = kstrtouint(buf, 10, &cap);
+	if (ret)
+		return ret;
+	/* Zero disables the cap. Require an exact OPP to avoid rounding up. */
+	if (cap) {
+		for (i = 0; i < hw->table_len; i++)
+			if (hw->freq_table[i] == cap)
+				break;
+		if (i == hw->table_len)
+			return -EINVAL;
+	}
+	ret = set_vote_cap(hw, cap);
+	if (ret < 0)
+		return ret;
 	return count;
 }
 
@@ -203,6 +287,7 @@ show_attr(boost_freq);
 DCVS_ATTR_RO(hw_min_freq);
 DCVS_ATTR_RO(hw_max_freq);
 DCVS_ATTR_RW(boost_freq);
+DCVS_ATTR_RW(hard_max_freq);
 DCVS_ATTR_RO(cur_freq);
 DCVS_ATTR_RO(available_frequencies);
 
@@ -210,6 +295,7 @@ static struct attribute *dcvs_hw_attrs[] = {
 	&hw_min_freq.attr,
 	&hw_max_freq.attr,
 	&boost_freq.attr,
+	&hard_max_freq.attr,
 	&cur_freq.attr,
 	&available_frequencies.attr,
 	NULL,
@@ -249,7 +335,21 @@ static void dcvs_hw_release(struct kobject *kobj)
 	kfree(to_dcvs_hw(kobj));
 }
 
-ATTRIBUTE_GROUPS(dcvs_hw);
+static umode_t dcvs_hw_visible(struct kobject *kobj, struct attribute *attr, int n)
+{
+	enum dcvs_hw_type type = to_dcvs_hw(kobj)->type;
+
+	if (attr == &hard_max_freq.attr && type != DCVS_DDR &&
+	    type != DCVS_LLCC && type != DCVS_L3)
+		return 0;
+	return attr->mode;
+}
+
+static const struct attribute_group dcvs_hw_group = {
+	.attrs = dcvs_hw_attrs,
+	.is_visible = dcvs_hw_visible,
+};
+__ATTRIBUTE_GROUPS(dcvs_hw);
 
 static struct kobj_type dcvs_hw_ktype = {
 	.release = dcvs_hw_release,
@@ -331,10 +431,7 @@ static int qcom_dcvs_sp_update(const char *name, struct dcvs_freq *votes,
 			mutex_unlock(&path->voter_lock);
 			return -EINVAL;
 		}
-		new_freq.ib = get_target_freq(path, new_freq.ib);
-		if (new_freq.ib != path->cur_freq.ib ||
-					new_freq.ab != path->cur_freq.ab)
-			ret = path->commit_dcvs_freqs(path, &new_freq, 1);
+		ret = commit_slow_vote(path, &new_freq, path->hw->hard_max_freq);
 		mutex_unlock(&path->voter_lock);
 		if (ret < 0)
 			return ret;
@@ -376,7 +473,10 @@ static int qcom_dcvs_fp_update(const char *name, struct dcvs_freq *votes,
 			return -EINVAL;
 
 		/* no aggregation required since only single client allowed */
-		new_freqs[i].ib = get_target_freq(path, votes[i].ib);
+		path->requested_ib = get_target_freq(path, votes[i].ib);
+		new_freqs[i].ib = path->requested_ib;
+		if (path->hw->hard_max_freq)
+			new_freqs[i].ib = min(new_freqs[i].ib, path->hw->hard_max_freq);
 		if (new_freqs[i].ib != path->cur_freq.ib)
 			commit_mask |= BIT(i);
 		trace_qcom_dcvs_update(name, hw_type, path->type, votes[i].ib,
