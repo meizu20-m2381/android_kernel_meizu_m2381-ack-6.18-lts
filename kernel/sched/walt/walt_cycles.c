@@ -76,14 +76,16 @@ static void walt_cpufreq_transition(void *unused, struct cpufreq_policy *policy)
 	u64 wc;
 	unsigned int mult_fact;
 
+	unsigned int cur_freq = cpufreq_policy_real_freq(policy);
+
 	wc = sched_clock();
 	for_each_cpu(i, policy->related_cpus) {
 		wcc = &per_cpu(walt_cc, i);
 		update_walt_compute_cpu_cycles(wcc, wc);
-		wcc->cur_freq_khz = policy->cur;
+		wcc->cur_freq_khz = cur_freq;
 	}
 
-	mult_fact = (policy->cur << SCHED_CAPACITY_SHIFT)/1000;
+	mult_fact = (cur_freq << SCHED_CAPACITY_SHIFT)/1000;
 	mult_fact = (mult_fact << SCHED_CAPACITY_SHIFT)/1000;
 	for_each_cpu(i, policy->related_cpus) {
 		wcc = &per_cpu(walt_cc, i);
@@ -100,7 +102,7 @@ void walt_cycle_counter_init(void)
 		struct walt_cpu_cycle *wcc = &per_cpu(walt_cc, i);
 
 		rwlock_init(&wcc->lock);
-		wcc->cur_freq_khz = cpufreq_quick_get(i);
+		wcc->cur_freq_khz = cpufreq_cpu_real_freq(i) ?: cpufreq_quick_get(i);
 		wcc->last_time_ns = 0;
 		wcc->cycles = 0;
 		wcc->mult_fact = (wcc->cur_freq_khz << SCHED_CAPACITY_SHIFT)/1000;

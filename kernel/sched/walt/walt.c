@@ -2654,8 +2654,9 @@ static u64 update_task_demand(struct task_struct *p, struct rq *rq,
 static inline unsigned int cpu_cur_freq(int cpu)
 {
 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu);
+	unsigned int real_freq = cpufreq_cpu_real_freq(cpu);
 
-	return wrq->cluster->cur_freq;
+	return real_freq ?: wrq->cluster->cur_freq;
 }
 
 static void
@@ -3502,6 +3503,7 @@ static void walt_update_cluster_topology(void)
 		if (policy) {
 			cluster->max_possible_freq = policy->cpuinfo.max_freq;
 			cluster->max_freq = policy->max;
+			cluster->cur_freq = cpufreq_policy_real_freq(policy) ?: 1;
 			for_each_cpu(i, &cluster->cpus) {
 				wrq = &per_cpu(walt_rq, i);
 				cpumask_copy(&wrq->freq_domain_cpumask,
@@ -4571,11 +4573,20 @@ void update_cpu_capacity_helper(int cpu)
 	thermal_cap = fmax_capacity - thermal_pressure;
 
 	cluster = cpu_cluster(cpu);
-	/* reduce the fmax_capacity under cpufreq constraints */
-	if (cluster->walt_internal_freq_limit != cluster->max_possible_freq)
-		fmax_capacity = mult_frac(fmax_capacity,
-					min(cluster->walt_internal_freq_limit, cluster->max_freq),
-					cluster->max_possible_freq);
+	/* reduce the fmax_capacity under cpufreq constraints, honoring coupled real freq */
+	{
+		unsigned int limit_freq = min(cluster->walt_internal_freq_limit,
+					      cluster->max_freq);
+		unsigned int real_freq = cpufreq_cpu_real_freq(cpu);
+
+		if (real_freq > limit_freq)
+			limit_freq = min(real_freq, cluster->max_possible_freq);
+
+		if (limit_freq && limit_freq < cluster->max_possible_freq)
+			fmax_capacity = mult_frac(fmax_capacity,
+						  limit_freq,
+						  cluster->max_possible_freq);
+	}
 
 	old = capacity_orig_of(cpu);
 	wrq->cpu_capacity_orig = min(fmax_capacity, thermal_cap);
@@ -4998,6 +5009,17 @@ fill_util:
 				       100, (u64)sched_ravg_window * scale);
 
 		scale = arch_scale_freq_capacity(fcpu);
+		if (!arch_scale_hw_pressure(fcpu)) {
+			unsigned int real_freq = cpufreq_cpu_real_freq(fcpu);
+			unsigned int ref_freq = arch_scale_freq_ref(fcpu);
+
+			if (real_freq && ref_freq) {
+				unsigned long real_scale =
+					((unsigned long)real_freq << SCHED_CAPACITY_SHIFT) /
+					ref_freq;
+				scale = max_t(unsigned long, scale, real_scale);
+			}
+		}
 		data->cur_cap_pct[i] = (scale * 100)/1024;
 		i++;
 	}
@@ -5119,6 +5141,25 @@ static void android_rvh_wake_up_new_task(void *unused, struct task_struct *new)
 	init_new_task_load(new);
 	add_new_task_to_grp(new);
 	update_instruction_data(WAKEUP_NEW);
+}
+
+static void walt_cpufreq_transition_notify(void *unused,
+					   struct cpufreq_policy *policy)
+{
+	struct walt_sched_cluster *cluster;
+	unsigned int real_freq;
+	int cpu;
+
+	if (unlikely(walt_disabled) || !policy)
+		return;
+
+	real_freq = cpufreq_policy_real_freq(policy);
+	cluster = cpu_cluster(policy->cpu);
+	if (real_freq)
+		WRITE_ONCE(cluster->cur_freq, real_freq);
+
+	for_each_cpu(cpu, policy->related_cpus)
+		update_cpu_capacity_helper(cpu);
 }
 
 static void walt_cpu_frequency_limits(void *unused, struct cpufreq_policy *policy)
@@ -6073,6 +6114,7 @@ static void register_walt_hooks(void)
 	register_trace_android_rvh_sched_exec(android_rvh_sched_exec, NULL);
 	register_trace_android_rvh_build_perf_domains(android_rvh_build_perf_domains, NULL);
 	register_trace_cpu_frequency_limits(walt_cpu_frequency_limits, NULL);
+	register_trace_android_rvh_cpufreq_transition(walt_cpufreq_transition_notify, NULL);
 	register_trace_android_rvh_do_sched_yield(walt_do_sched_yield, NULL);
 	register_trace_android_rvh_update_thermal_stats(android_rvh_update_thermal_stats, NULL);
 	register_trace_android_vh_dup_task_struct(android_vh_dup_task_struct, NULL);

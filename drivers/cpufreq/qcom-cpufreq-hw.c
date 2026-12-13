@@ -43,6 +43,11 @@ struct qcom_cpufreq_soc_data {
 	u8 lut_row_size;
 };
 
+struct qcom_cpufreq_lut_entry {
+	u32 freq;
+	u32 volt;
+};
+
 struct qcom_cpufreq_data {
 	void __iomem *base;
 
@@ -59,7 +64,16 @@ struct qcom_cpufreq_data {
 	struct clk_hw cpu_clk;
 
 	bool per_core_dcvs;
+
+	struct qcom_cpufreq_data *peer;
+	struct qcom_cpufreq_lut_entry lut[LUT_MAX_ENTRIES];
+	unsigned int lut_count;
+	unsigned int req_freq;
+	unsigned int req_volt;
+	unsigned int real_freq;
 };
+
+static DEFINE_RAW_SPINLOCK(qcom_coupled_lock);
 
 static struct {
 	struct qcom_cpufreq_data *data;
@@ -111,6 +125,126 @@ static int qcom_cpufreq_update_opp(struct device *cpu_dev,
 	return dev_pm_opp_enable(cpu_dev, freq_hz);
 }
 
+static unsigned int qcom_cpufreq_freq_to_volt(const struct qcom_cpufreq_data *data,
+					      unsigned int freq)
+{
+	unsigned int i;
+
+	if (!data->lut_count)
+		return 0;
+
+	for (i = 0; i < data->lut_count; i++) {
+		if (data->lut[i].freq >= freq)
+			return data->lut[i].volt;
+	}
+
+	return data->lut[data->lut_count - 1].volt;
+}
+
+static unsigned int qcom_cpufreq_volt_to_freq(const struct qcom_cpufreq_data *data,
+					      unsigned int volt)
+{
+	unsigned int i, freq = 0;
+
+	for (i = 0; i < data->lut_count; i++) {
+		if (data->lut[i].volt <= volt)
+			freq = data->lut[i].freq;
+		else
+			break;
+	}
+
+	return freq;
+}
+
+static void qcom_cpufreq_sync_coupled_freq(struct qcom_cpufreq_data *data,
+					   unsigned int req_freq)
+{
+	struct qcom_cpufreq_data *peer = data->peer;
+	struct cpufreq_policy *peer_policy = NULL;
+	unsigned int self_real, peer_real = 0, old_peer_real = 0;
+	unsigned long flags;
+
+	if (!peer) {
+		WRITE_ONCE(data->real_freq, req_freq);
+		return;
+	}
+
+	raw_spin_lock_irqsave(&qcom_coupled_lock, flags);
+	data->req_freq = req_freq;
+	data->req_volt = qcom_cpufreq_freq_to_volt(data, req_freq);
+	self_real = req_freq;
+
+	if (peer && peer->lut_count && peer->policy) {
+		unsigned int rail_volt = max(data->req_volt, peer->req_volt);
+
+		self_real = max(req_freq,
+				qcom_cpufreq_volt_to_freq(data, rail_volt));
+		old_peer_real = peer->real_freq;
+		peer_real = max(peer->req_freq,
+				qcom_cpufreq_volt_to_freq(peer, rail_volt));
+		WRITE_ONCE(peer->real_freq, peer_real);
+		if (peer_real != old_peer_real)
+			peer_policy = peer->policy;
+	}
+
+	WRITE_ONCE(data->real_freq, self_real);
+	raw_spin_unlock_irqrestore(&qcom_coupled_lock, flags);
+
+	if (peer_policy && peer_real)
+		cpufreq_notify_real_freq_change(peer_policy, peer_real);
+}
+
+static unsigned int qcom_cpufreq_hw_get_real_freq(struct cpufreq_policy *policy)
+{
+	struct qcom_cpufreq_data *data;
+	unsigned int real_freq;
+
+	if (!policy)
+		return 0;
+
+	data = policy->driver_data;
+	if (!data)
+		return policy->cur;
+
+	real_freq = READ_ONCE(data->real_freq);
+	return real_freq ?: policy->cur;
+}
+
+static unsigned int qcom_cpufreq_hw_predict_peer_freq(struct cpufreq_policy *policy,
+						      unsigned int req_freq,
+						      int *peer_cpu)
+{
+	struct qcom_cpufreq_data *data, *peer;
+	struct cpufreq_policy *peer_policy;
+	unsigned int volt;
+
+	if (!policy)
+		return 0;
+
+	data = policy->driver_data;
+	if (!data || !data->peer || !data->lut_count)
+		return 0;
+
+	peer = data->peer;
+	peer_policy = READ_ONCE(peer->policy);
+	if (!peer_policy || !peer->lut_count)
+		return 0;
+
+	if (peer_cpu)
+		*peer_cpu = peer_policy->cpu;
+
+	if (!req_freq)
+		return 0;
+
+	volt = qcom_cpufreq_freq_to_volt(data, req_freq);
+	return qcom_cpufreq_volt_to_freq(peer, volt);
+}
+
+static const struct cpufreq_real_freq_ops qcom_cpufreq_real_freq_ops = {
+	.get_real_freq = qcom_cpufreq_hw_get_real_freq,
+	.predict_peer_freq = qcom_cpufreq_hw_predict_peer_freq,
+};
+
 static int qcom_cpufreq_hw_target_index(struct cpufreq_policy *policy,
 					unsigned int index)
 {
@@ -124,6 +258,8 @@ static int qcom_cpufreq_hw_target_index(struct cpufreq_policy *policy,
 	if (data->per_core_dcvs)
 		for (i = 1; i < cpumask_weight(policy->related_cpus); i++)
 			writel_relaxed(index, data->base + soc_data->reg_perf_state + i * 4);
+
+	qcom_cpufreq_sync_coupled_freq(data, freq);
 
 	if (icc_scaling_enabled)
 		qcom_cpufreq_set_bw(policy, freq);
@@ -159,6 +295,8 @@ static unsigned int qcom_cpufreq_get_freq(struct cpufreq_policy *policy)
 	index = readl_relaxed(data->base + soc_data->reg_perf_state);
 	index = min(index, LUT_MAX_ENTRIES - 1);
 
+	qcom_cpufreq_sync_coupled_freq(data, policy->freq_table[index].frequency);
+
 	return policy->freq_table[index].frequency;
 }
 
@@ -174,7 +312,7 @@ static unsigned int __qcom_cpufreq_hw_get(struct cpufreq_policy *policy)
 	if (data->throttle_irq >= 0)
 		return qcom_lmh_get_throttle_freq(data) / HZ_PER_KHZ;
 
-	return qcom_cpufreq_get_freq(policy);
+	return qcom_cpufreq_hw_get_real_freq(policy) ?: qcom_cpufreq_get_freq(policy);
 }
 
 static unsigned int qcom_cpufreq_hw_get(unsigned int cpu)
@@ -188,6 +326,7 @@ static unsigned int qcom_cpufreq_hw_fast_switch(struct cpufreq_policy *policy,
 	struct qcom_cpufreq_data *data = policy->driver_data;
 	const struct qcom_cpufreq_soc_data *soc_data = qcom_cpufreq.soc_data;
 	unsigned int index;
+	unsigned int freq;
 	unsigned int i;
 
 	index = policy->cached_resolved_idx;
@@ -197,7 +336,10 @@ static unsigned int qcom_cpufreq_hw_fast_switch(struct cpufreq_policy *policy,
 		for (i = 1; i < cpumask_weight(policy->related_cpus); i++)
 			writel_relaxed(index, data->base + soc_data->reg_perf_state + i * 4);
 
-	return policy->freq_table[index].frequency;
+	freq = policy->freq_table[index].frequency;
+	qcom_cpufreq_sync_coupled_freq(data, freq);
+
+	return freq;
 }
 
 static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
@@ -211,6 +353,8 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 	int ret;
 	struct qcom_cpufreq_data *drv_data = policy->driver_data;
 	const struct qcom_cpufreq_soc_data *soc_data = qcom_cpufreq.soc_data;
+
+	drv_data->lut_count = 0;
 
 	table = kcalloc(LUT_MAX_ENTRIES + 1, sizeof(*table), GFP_KERNEL);
 	if (!table)
@@ -260,6 +404,11 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 		} else if (freq != prev_freq) {
 			if (!qcom_cpufreq_update_opp(cpu_dev, freq, volt)) {
 				table[i].frequency = freq;
+				if (drv_data->lut_count < LUT_MAX_ENTRIES) {
+					drv_data->lut[drv_data->lut_count].freq = freq;
+					drv_data->lut[drv_data->lut_count].volt = volt;
+					drv_data->lut_count++;
+				}
 				if (qcom_cpufreq.lut_uses_core_count && core_count < full_core_count)
 					table[i].flags = CPUFREQ_BOOST_FREQ;
 				dev_dbg(cpu_dev, "index=%d freq=%d, core_count %d\n", i,
@@ -285,6 +434,11 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 				if (!qcom_cpufreq_update_opp(cpu_dev, prev_freq, volt)) {
 					prev->frequency = prev_freq;
 					prev->flags = CPUFREQ_BOOST_FREQ;
+					if (drv_data->lut_count < LUT_MAX_ENTRIES) {
+						drv_data->lut[drv_data->lut_count].freq = prev_freq;
+						drv_data->lut[drv_data->lut_count].volt = volt;
+						drv_data->lut_count++;
+					}
 				} else {
 					dev_warn(cpu_dev, "failed to update OPP for freq=%d\n",
 						 freq);
@@ -368,7 +522,8 @@ static void qcom_lmh_dcvs_notify(struct qcom_cpufreq_data *data)
 	 * If h/w throttled frequency is higher than what cpufreq has requested
 	 * for, then stop polling and switch back to interrupt mechanism.
 	 */
-	if (throttled_freq >= qcom_cpufreq_get_freq(cpufreq_cpu_get_raw(cpu)))
+	if (throttled_freq >= (qcom_cpufreq_hw_get_real_freq(policy) ?:
+			       qcom_cpufreq_get_freq(policy)))
 		enable_irq(data->throttle_irq);
 	else
 		mod_delayed_work(system_highpri_wq, &data->throttle_work,
@@ -575,6 +730,7 @@ static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 		goto free_lut;
 
 	data->policy = policy;
+	qcom_cpufreq_sync_coupled_freq(data, qcom_cpufreq_get_freq(policy));
 	return 0;
 
 free_lut:
@@ -592,8 +748,15 @@ static void qcom_cpufreq_hw_cpu_exit(struct cpufreq_policy *policy)
 
 	dev_pm_opp_remove_all_dynamic(cpu_dev);
 	dev_pm_opp_of_cpumask_remove_table(policy->related_cpus);
+	unsigned long flags;
+
 	qcom_cpufreq_hw_lmh_exit(data);
+	raw_spin_lock_irqsave(&qcom_coupled_lock, flags);
 	data->policy = NULL;
+	data->req_freq = 0;
+	data->req_volt = 0;
+	WRITE_ONCE(data->real_freq, 0);
+	raw_spin_unlock_irqrestore(&qcom_coupled_lock, flags);
 	kfree(policy->freq_table);
 }
 
@@ -692,6 +855,10 @@ static int qcom_cpufreq_hw_driver_probe(struct platform_device *pdev)
 	/* SM8550 records the supported core count, including on its one-core domain. */
 	qcom_cpufreq.lut_uses_core_count =
 		of_device_is_compatible(dev->of_node, "qcom,sm8550-cpufreq-epss");
+	if (qcom_cpufreq.lut_uses_core_count && num_domains >= 3) {
+		qcom_cpufreq.data[1].peer = &qcom_cpufreq.data[2];
+		qcom_cpufreq.data[2].peer = &qcom_cpufreq.data[1];
+	}
 	qcom_cpufreq.soc_data = of_device_get_match_data(dev);
 	if (!qcom_cpufreq.soc_data)
 		return -ENODEV;
@@ -741,17 +908,21 @@ static int qcom_cpufreq_hw_driver_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	cpufreq_register_real_freq_ops(&qcom_cpufreq_real_freq_ops);
 	ret = cpufreq_register_driver(&cpufreq_qcom_hw_driver);
-	if (ret)
+	if (ret) {
+		cpufreq_unregister_real_freq_ops(&qcom_cpufreq_real_freq_ops);
 		dev_err(dev, "CPUFreq HW driver failed to register\n");
-	else
+	} else {
 		dev_dbg(dev, "QCOM CPUFreq HW driver initialized\n");
+	}
 
 	return ret;
 }
 
 static void qcom_cpufreq_hw_driver_remove(struct platform_device *pdev)
 {
+	cpufreq_unregister_real_freq_ops(&qcom_cpufreq_real_freq_ops);
 	cpufreq_unregister_driver(&cpufreq_qcom_hw_driver);
 }
 

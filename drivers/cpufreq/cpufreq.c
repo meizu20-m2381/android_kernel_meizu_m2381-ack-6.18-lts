@@ -122,6 +122,95 @@ bool have_governor_per_policy(void)
 EXPORT_SYMBOL_GPL(have_governor_per_policy);
 
 static struct kobject *cpufreq_global_kobject;
+static const struct cpufreq_real_freq_ops *cpufreq_real_freq_ops;
+static bool cur_freq_clamp_to_max = true;
+
+void cpufreq_register_real_freq_ops(const struct cpufreq_real_freq_ops *ops)
+{
+	WRITE_ONCE(cpufreq_real_freq_ops, ops);
+}
+EXPORT_SYMBOL_GPL(cpufreq_register_real_freq_ops);
+
+void cpufreq_unregister_real_freq_ops(const struct cpufreq_real_freq_ops *ops)
+{
+	if (READ_ONCE(cpufreq_real_freq_ops) == ops)
+		WRITE_ONCE(cpufreq_real_freq_ops, NULL);
+}
+EXPORT_SYMBOL_GPL(cpufreq_unregister_real_freq_ops);
+
+unsigned int cpufreq_policy_real_freq(struct cpufreq_policy *policy)
+{
+	const struct cpufreq_real_freq_ops *ops;
+	unsigned int freq;
+
+	if (!policy)
+		return 0;
+
+	ops = READ_ONCE(cpufreq_real_freq_ops);
+	if (ops && ops->get_real_freq) {
+		freq = ops->get_real_freq(policy);
+		if (freq)
+			return freq;
+	}
+
+	return policy->cur;
+}
+EXPORT_SYMBOL_GPL(cpufreq_policy_real_freq);
+
+unsigned int cpufreq_cpu_real_freq(unsigned int cpu)
+{
+	return cpufreq_policy_real_freq(cpufreq_cpu_get_raw(cpu));
+}
+EXPORT_SYMBOL_GPL(cpufreq_cpu_real_freq);
+
+unsigned int cpufreq_cpu_predict_peer_freq(unsigned int cpu,
+					   unsigned int req_freq,
+					   int *peer_cpu)
+{
+	const struct cpufreq_real_freq_ops *ops;
+	struct cpufreq_policy *policy;
+
+	policy = cpufreq_cpu_get_raw(cpu);
+	if (!policy)
+		return 0;
+
+	ops = READ_ONCE(cpufreq_real_freq_ops);
+	if (ops && ops->predict_peer_freq)
+		return ops->predict_peer_freq(policy, req_freq, peer_cpu);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(cpufreq_cpu_predict_peer_freq);
+
+void cpufreq_notify_real_freq_change(struct cpufreq_policy *policy,
+				     unsigned int real_freq)
+{
+	unsigned int latest_freq;
+
+	if (!policy)
+		return;
+
+	latest_freq = cpufreq_policy_real_freq(policy) ?: real_freq;
+	if (!latest_freq)
+		return;
+
+	if (arch_scale_freq_ref(policy->cpu))
+		arch_set_freq_scale(policy->related_cpus, latest_freq,
+				    arch_scale_freq_ref(policy->cpu));
+
+	trace_android_rvh_cpufreq_transition(policy);
+}
+EXPORT_SYMBOL_GPL(cpufreq_notify_real_freq_change);
+
+static unsigned int cpufreq_clamp_cur_for_display(struct cpufreq_policy *policy,
+						  unsigned int freq)
+{
+	if (READ_ONCE(cur_freq_clamp_to_max) && policy->max &&
+	    freq > policy->max)
+		return policy->max;
+
+	return freq;
+}
 
 struct kobject *get_governor_parent_kobj(struct cpufreq_policy *policy)
 {
@@ -416,7 +505,7 @@ void cpufreq_freq_transition_end(struct cpufreq_policy *policy,
 	cpufreq_notify_post_transition(policy, freqs, transition_failed);
 
 	arch_set_freq_scale(policy->related_cpus,
-			    policy->cur,
+			    cpufreq_policy_real_freq(policy),
 			    arch_scale_freq_ref(policy->cpu));
 
 	spin_lock(&policy->transition_lock);
@@ -744,20 +833,19 @@ static inline bool cpufreq_avg_freq_supported(struct cpufreq_policy *policy)
 
 static ssize_t show_scaling_cur_freq(struct cpufreq_policy *policy, char *buf)
 {
-	ssize_t ret;
 	int freq;
 
 	freq = IS_ENABLED(CONFIG_CPUFREQ_ARCH_CUR_FREQ)
 		? arch_freq_get_on_cpu(policy->cpu)
 		: 0;
 
-	if (freq > 0)
-		ret = sysfs_emit(buf, "%u\n", freq);
-	else if (cpufreq_driver->setpolicy && cpufreq_driver->get)
-		ret = sysfs_emit(buf, "%u\n", cpufreq_driver->get(policy->cpu));
-	else
-		ret = sysfs_emit(buf, "%u\n", policy->cur);
-	return ret;
+	if (freq <= 0 && cpufreq_driver->get)
+		freq = cpufreq_driver->get(policy->cpu);
+	if (freq <= 0)
+		freq = cpufreq_policy_real_freq(policy);
+
+	return sysfs_emit(buf, "%u\n",
+			  cpufreq_clamp_cur_for_display(policy, freq));
 }
 
 /*
@@ -790,7 +878,8 @@ static ssize_t show_cpuinfo_cur_freq(struct cpufreq_policy *policy,
 	unsigned int cur_freq = __cpufreq_get(policy);
 
 	if (cur_freq)
-		return sysfs_emit(buf, "%u\n", cur_freq);
+		return sysfs_emit(buf, "%u\n",
+				  cpufreq_clamp_cur_for_display(policy, cur_freq));
 
 	return sysfs_emit(buf, "<unknown>\n");
 }
@@ -2233,7 +2322,8 @@ unsigned int cpufreq_driver_fast_switch(struct cpufreq_policy *policy,
 		return 0;
 
 	policy->cur = freq;
-	arch_set_freq_scale(policy->related_cpus, freq,
+	arch_set_freq_scale(policy->related_cpus,
+			    cpufreq_policy_real_freq(policy),
 			    arch_scale_freq_ref(policy->cpu));
 	cpufreq_stats_record_transition(policy, freq);
 	cpufreq_times_record_transition(policy, freq);
@@ -2901,6 +2991,31 @@ static bool cpufreq_boost_supported(void)
 	return cpufreq_driver->set_boost;
 }
 
+static ssize_t cur_freq_clamp_to_max_show(struct kobject *kobj,
+					  struct kobj_attribute *attr,
+					  char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(cur_freq_clamp_to_max));
+}
+
+static ssize_t cur_freq_clamp_to_max_store(struct kobject *kobj,
+					   struct kobj_attribute *attr,
+					   const char *buf, size_t count)
+{
+	bool val;
+	int ret;
+
+	ret = kstrtobool(buf, &val);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(cur_freq_clamp_to_max, val);
+	return count;
+}
+
+static struct kobj_attribute cur_freq_clamp_to_max_attr =
+	__ATTR_RW(cur_freq_clamp_to_max);
+
 static int create_boost_sysfs_file(void)
 {
 	int ret;
@@ -3096,6 +3211,11 @@ static int __init cpufreq_core_init(void)
 		put_device(dev_root);
 	}
 	BUG_ON(!cpufreq_global_kobject);
+
+	if (sysfs_create_file(cpufreq_global_kobject,
+			      &cur_freq_clamp_to_max_attr.attr))
+		pr_err("%s: cannot register cur_freq_clamp_to_max sysfs file\n",
+		       __func__);
 
 	if (!strlen(default_governor))
 		strscpy(default_governor, gov->name, CPUFREQ_NAME_LEN);

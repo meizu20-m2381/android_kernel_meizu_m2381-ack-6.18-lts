@@ -138,7 +138,7 @@ static void cpufreq_timing_idle_enter(void *unused, int *state,
 	if (!policy)
 		return;
 
-	cur_freq = policy->cur;
+	cur_freq = cpufreq_policy_real_freq(policy);
 
 	spin_lock_irqsave(CPUFREQ_LOCK(cpu), flags);
 
@@ -165,7 +165,7 @@ static void cpufreq_timing_idle_exit(void *unused, int state,
 	if (!policy)
 		return;
 
-	cur_freq = policy->cur;
+	cur_freq = cpufreq_policy_real_freq(policy);
 
 	spin_lock_irqsave(CPUFREQ_LOCK(cpu), flags);
 
@@ -186,7 +186,7 @@ static void cpufreq_timing_transition(void *unused, struct cpufreq_policy *polic
 
 	int cpu;
 	unsigned long flags;
-	unsigned int new_freq = policy->cur;
+	unsigned int new_freq = cpufreq_policy_real_freq(policy);
 
 	for_each_cpu(cpu, policy->related_cpus) {
 		struct cpu_freq_time *freq_time_last, *freq_time_new;
@@ -242,7 +242,7 @@ static void cpufreq_time_hook_unregister(void)
 static int cpufreq_time_table_init(struct cpufreq_policy *policy, int cpu)
 {
 	int ret;
-	unsigned int freq = policy->cur;
+	unsigned int freq = cpufreq_policy_real_freq(policy);
 	struct cpufreq_frequency_table *freq_table;
 
 	cpufreq_for_each_valid_entry(freq_table, policy->freq_table) {
@@ -347,7 +347,7 @@ static int cpufreq_time_statistic_dump_handler(const struct ctl_table *table,
 		if (!policy)
 			continue;
 
-		cpufreq = policy->cur;
+		cpufreq = cpufreq_policy_real_freq(policy);
 
 		rcu_read_lock();
 

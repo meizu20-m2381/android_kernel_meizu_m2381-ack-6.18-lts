@@ -231,8 +231,24 @@ static inline bool policy_is_shared(struct cpufreq_policy *policy)
 }
 
 #ifdef CONFIG_CPU_FREQ
+struct cpufreq_real_freq_ops {
+	unsigned int (*get_real_freq)(struct cpufreq_policy *policy);
+	unsigned int (*predict_peer_freq)(struct cpufreq_policy *policy,
+					  unsigned int req_freq,
+					  int *peer_cpu);
+};
+
 unsigned int cpufreq_get(unsigned int cpu);
 unsigned int cpufreq_quick_get(unsigned int cpu);
+void cpufreq_register_real_freq_ops(const struct cpufreq_real_freq_ops *ops);
+void cpufreq_unregister_real_freq_ops(const struct cpufreq_real_freq_ops *ops);
+unsigned int cpufreq_policy_real_freq(struct cpufreq_policy *policy);
+unsigned int cpufreq_cpu_real_freq(unsigned int cpu);
+unsigned int cpufreq_cpu_predict_peer_freq(unsigned int cpu,
+					   unsigned int req_freq,
+					   int *peer_cpu);
+void cpufreq_notify_real_freq_change(struct cpufreq_policy *policy,
+				     unsigned int real_freq);
 unsigned int cpufreq_quick_get_max(unsigned int cpu);
 unsigned int cpufreq_get_hw_max_freq(unsigned int cpu);
 void disable_cpufreq(void);
@@ -262,6 +278,24 @@ static inline unsigned int cpufreq_get(unsigned int cpu)
 static inline unsigned int cpufreq_quick_get(unsigned int cpu)
 {
 	return 0;
+}
+static inline unsigned int cpufreq_policy_real_freq(struct cpufreq_policy *policy)
+{
+	return 0;
+}
+static inline unsigned int cpufreq_cpu_real_freq(unsigned int cpu)
+{
+	return 0;
+}
+static inline unsigned int cpufreq_cpu_predict_peer_freq(unsigned int cpu,
+							 unsigned int req_freq,
+							 int *peer_cpu)
+{
+	return 0;
+}
+static inline void cpufreq_notify_real_freq_change(struct cpufreq_policy *policy,
+						   unsigned int real_freq)
+{
 }
 static inline unsigned int cpufreq_quick_get_max(unsigned int cpu)
 {

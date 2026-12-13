@@ -102,6 +102,7 @@ unsigned int sysctl_sched_cluster_util_thres_pct_clust[MAX_CLUSTERS];
 unsigned int sysctl_ed_boost_pct;
 unsigned int sysctl_em_inflate_pct;
 unsigned int sysctl_em_inflate_thres;
+unsigned int sysctl_sched_coupled_eas = 1;
 unsigned int sysctl_sched_heavy_nr;
 unsigned int sysctl_max_freq_partial_halt;
 unsigned int sysctl_freq_cap[MAX_CLUSTERS];
@@ -2229,6 +2230,15 @@ static struct ctl_table walt_table[] = {
 		.proc_handler	= proc_douintvec_minmax,
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= &one_thousand_twenty_four,
+	},
+	{
+		.procname	= "sched_coupled_eas",
+		.data		= &sysctl_sched_coupled_eas,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_douintvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
 	},
 	{
 		.procname	= "sched_heavy_nr",

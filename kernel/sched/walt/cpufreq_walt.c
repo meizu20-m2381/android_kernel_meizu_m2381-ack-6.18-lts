@@ -159,7 +159,7 @@ static void waltgov_fast_switch(struct waltgov_policy *wg_policy, u64 time,
 {
 	struct cpufreq_policy *policy = wg_policy->policy;
 
-	waltgov_track_cycles(wg_policy, wg_policy->policy->cur, time);
+	waltgov_track_cycles(wg_policy, cpufreq_policy_real_freq(policy), time);
 	cpufreq_driver_fast_switch(policy, next_freq);
 }
 
@@ -644,7 +644,7 @@ static void waltgov_update_freq(struct waltgov_callback *cb, u64 time,
 	raw_spin_lock(&wg_policy->update_lock);
 
 	waltgov_calc_avg_cap(wg_policy, wg_cpu->walt_load.ws,
-			   wg_policy->policy->cur);
+			   cpufreq_policy_real_freq(wg_policy->policy));
 
 	trace_waltgov_util_update(wg_cpu->cpu, wg_cpu->util, wg_policy->avg_cap,
 				arch_scale_cpu_capacity(wg_cpu->cpu),
@@ -679,7 +679,7 @@ static void waltgov_work(struct kthread_work *work)
 
 	raw_spin_lock_irqsave(&wg_policy->update_lock, flags);
 	freq = wg_policy->next_freq;
-	waltgov_track_cycles(wg_policy, wg_policy->policy->cur,
+	waltgov_track_cycles(wg_policy, cpufreq_policy_real_freq(wg_policy->policy),
 			   walt_sched_clock());
 	raw_spin_unlock_irqrestore(&wg_policy->update_lock, flags);
 
@@ -1540,7 +1540,7 @@ static void waltgov_limits(struct cpufreq_policy *policy)
 	if (!policy->fast_switch_enabled) {
 		mutex_lock(&wg_policy->work_lock);
 		raw_spin_lock_irqsave(&wg_policy->update_lock, flags);
-		waltgov_track_cycles(wg_policy, wg_policy->policy->cur,
+		waltgov_track_cycles(wg_policy, cpufreq_policy_real_freq(policy),
 				   walt_sched_clock());
 		raw_spin_unlock_irqrestore(&wg_policy->update_lock, flags);
 		cpufreq_policy_apply_limits(policy);
