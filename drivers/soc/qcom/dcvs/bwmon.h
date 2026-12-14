@@ -10,6 +10,7 @@
 #include <linux/kernel.h>
 #include <linux/notifier.h>
 #include <soc/qcom/dcvs.h>
+#include "dcvs-map.h"
 
 #define NUM_MBPS_ZONES		10
 #define UP_WAKE			1
@@ -34,11 +35,6 @@ struct bwmon_spec {
 	bool hw_sampling;
 	bool has_global_base;
 	enum mon_reg_type reg_type;
-};
-
-struct bwmon_second_map {
-	u32 src_freq;
-	u32 dst_freq;
 };
 
 /**
@@ -74,7 +70,7 @@ struct bw_hwmon {
 	bool			second_vote_supported;
 	u32			second_vote_limit;
 	char			second_dev_name[MAX_NAME_SIZE + 1];
-	struct bwmon_second_map	*second_map;
+	struct dcvs_map		second_map;
 	cpumask_t		low_power_cluster_cpus;
 	struct hwmon_node	*node;
 	ktime_t			last_update_ts;

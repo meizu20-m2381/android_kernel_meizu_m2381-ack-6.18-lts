@@ -34,6 +34,7 @@
 #include <linux/scmi_protocol.h>
 #include <linux/scmi_memlat.h>
 #include "trace-dcvs.h"
+#include "dcvs-map.h"
 
 #define MAX_MEMLAT_GRPS	NUM_DCVS_HW_TYPES
 #define FP_NAME		"memlat_fp"
@@ -101,11 +102,6 @@ struct cpu_stats {
 	u32				spm[MAX_MEMLAT_GRPS];
 };
 
-struct cpufreq_memfreq_map {
-	unsigned int			cpufreq_mhz;
-	unsigned int			memfreq_khz;
-};
-
 /* cur_freq is maintained by sampling algorithm only */
 struct memlat_mon {
 	struct device			*dev;
@@ -113,8 +109,7 @@ struct memlat_mon {
 	enum mon_type			type;
 	u32				cpus_mpidr;
 	cpumask_t			cpus;
-	struct cpufreq_memfreq_map	*freq_map;
-	u32				freq_map_len;
+	struct dcvs_map			map;
 	u32				ipm_ceil;
 	u32				fe_stall_floor;
 	u32				be_stall_floor;
@@ -345,24 +340,25 @@ static ssize_t store_max_freq(struct kobject *kobj,
 	return count;
 }
 
-static ssize_t show_freq_map(struct kobject *kobj,
-			struct attribute *attr, char *buf)
+static ssize_t show_freq_map(struct kobject *kobj, struct attribute *attr, char *buf)
+{
+	return dcvs_map_show(&to_memlat_mon(kobj)->map, buf, false);
+}
+
+static ssize_t show_freq_map_default(struct kobject *kobj, struct attribute *attr,
+				     char *buf)
+{
+	return dcvs_map_show(&to_memlat_mon(kobj)->map, buf, true);
+}
+
+static ssize_t store_freq_map(struct kobject *kobj, struct attribute *attr,
+			      const char *buf, size_t count)
 {
 	struct memlat_mon *mon = to_memlat_mon(kobj);
-	struct cpufreq_memfreq_map *map = mon->freq_map;
-	unsigned int cnt = 0;
 
-	cnt += scnprintf(buf, PAGE_SIZE, "CPU freq (MHz)\tMem freq (kHz)\n");
-
-	while (map->cpufreq_mhz && cnt < PAGE_SIZE) {
-		cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt, "%14u\t%14u\n",
-				map->cpufreq_mhz, map->memfreq_khz);
-		map++;
-	}
-	if (cnt < PAGE_SIZE)
-		cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt, "\n");
-
-	return cnt;
+	if (mon->type != SAMPLING_MON)
+		return -EOPNOTSUPP;
+	return dcvs_map_store(&mon->map, buf, count);
 }
 
 #define MIN_SAMPLE_MS	4U
@@ -708,7 +704,8 @@ MEMLAT_ATTR_RW(adaptive_level_1);
 
 MEMLAT_ATTR_RW(min_freq);
 MEMLAT_ATTR_RW(max_freq);
-MEMLAT_ATTR_RO(freq_map);
+MEMLAT_ATTR_RW(freq_map);
+MEMLAT_ATTR_RO(freq_map_default);
 MEMLAT_ATTR_RO(cur_freq);
 MEMLAT_ATTR_RW(ipm_ceil);
 MEMLAT_ATTR_RW(fe_stall_floor);
@@ -745,6 +742,7 @@ static struct attribute *memlat_mon_attrs[] = {
 	&min_freq.attr,
 	&max_freq.attr,
 	&freq_map.attr,
+	&freq_map_default.attr,
 	&cur_freq.attr,
 	&ipm_ceil.attr,
 	&fe_stall_floor.attr,
@@ -765,6 +763,7 @@ static struct attribute *compute_mon_attrs[] = {
 	&min_freq.attr,
 	&max_freq.attr,
 	&freq_map.attr,
+	&freq_map_default.attr,
 	&cur_freq.attr,
 	NULL,
 };
@@ -806,7 +805,18 @@ static struct kobj_type memlat_settings_ktype = {
 
 };
 
-ATTRIBUTE_GROUPS(memlat_mon);
+static umode_t mon_visible(struct kobject *kobj, struct attribute *attr, int index)
+{
+	if (attr == &freq_map.attr && to_memlat_mon(kobj)->type != SAMPLING_MON)
+		return 0444;
+	return attr->mode;
+}
+
+static const struct attribute_group memlat_mon_group = {
+	.attrs = memlat_mon_attrs,
+	.is_visible = mon_visible,
+};
+__ATTRIBUTE_GROUPS(memlat_mon);
 
 static struct kobj_type memlat_mon_ktype = {
 	.sysfs_ops	= &memlat_sysfs_ops,
@@ -814,7 +824,11 @@ static struct kobj_type memlat_mon_ktype = {
 
 };
 
-ATTRIBUTE_GROUPS(compute_mon);
+static const struct attribute_group compute_mon_group = {
+	.attrs = compute_mon_attrs,
+	.is_visible = mon_visible,
+};
+__ATTRIBUTE_GROUPS(compute_mon);
 
 static struct kobj_type compute_mon_ktype = {
 	.sysfs_ops	= &memlat_sysfs_ops,
@@ -829,24 +843,6 @@ static struct kobj_type memlat_grp_ktype = {
 	.default_groups	= memlat_grp_groups,
 
 };
-
-static u32 cpufreq_to_memfreq(struct memlat_mon *mon, u32 cpu_mhz)
-{
-	struct cpufreq_memfreq_map *map = mon->freq_map;
-	u32 mem_khz = 0;
-
-	if (!map)
-		goto out;
-
-	while (map->cpufreq_mhz && map->cpufreq_mhz < cpu_mhz)
-		map++;
-	if (!map->cpufreq_mhz)
-		map--;
-	mem_khz = map->memfreq_khz;
-
-out:
-	return mem_khz;
-}
 
 static void calculate_sampling_stats(void)
 {
@@ -994,14 +990,14 @@ static inline void apply_adaptive_freq(struct memlat_group *memlat_grp,
 
 static void calculate_spm_boost(struct memlat_mon *mon, unsigned int *max_memfreq,
 	unsigned int max_spm_cpufreq, unsigned int max_spm, unsigned long long max_miss,
-	int max_cpu, unsigned int max_cpufreq)
+	int max_cpu, unsigned int max_cpufreq, const struct dcvs_table *table)
 {
 	char flags = 'N';
 	u32 i, j, vote_idx;
 	int factor;
 	u32 miss_delta, max_max_spm_cpufreq = 0, base_vote = 0, indexed_spm_thres = 0,
 		avg_spm = 0, indexed_disable_spm_value = 0, miss_delta_pct = 0;
-	struct cpufreq_memfreq_map *map;
+	const struct dcvs_pair *map = table->rows;
 
 	base_vote = *max_memfreq;
 	mon->spm_sampled_max_spm[mon->spm_sampled_spm_idx] = max_spm;
@@ -1039,23 +1035,22 @@ static void calculate_spm_boost(struct memlat_mon *mon, unsigned int *max_memfre
 		mon->spm_vote_inc_steps = 0;
 		flags = 'O';
 	}
-	map = mon->freq_map;
 	if (mon->spm_vote_inc_steps && *max_memfreq < mon->spm_max_vote) {
-		for (i = 0; i < mon->freq_map_len && map[i].cpufreq_mhz; i++) {
-			if (map[i].memfreq_khz >= *max_memfreq)
+		for (i = 0; i < table->nr && map[i].src; i++) {
+			if (map[i].dst >= *max_memfreq)
 				break;
 		}
-		for (j = i; j < mon->freq_map_len && map[j].cpufreq_mhz; j++) {
-			if (map[j].memfreq_khz >= mon->spm_max_vote)
+		for (j = i; j < table->nr && map[j].src; j++) {
+			if (map[j].dst >= mon->spm_max_vote)
 				break;
 		}
-		if (i != mon->freq_map_len && j != mon->freq_map_len) {
+		if (i != table->nr && j != table->nr) {
 			vote_idx = i + mon->spm_vote_inc_steps;
 			vote_idx = min(vote_idx, j);
 			if (i + mon->spm_vote_inc_steps > j)
 				mon->spm_vote_inc_steps = j - i;
-			if (vote_idx < mon->freq_map_len && map[vote_idx].memfreq_khz)
-				*max_memfreq = min(map[vote_idx].memfreq_khz,
+			if (vote_idx < table->nr && map[vote_idx].dst)
+				*max_memfreq = min(map[vote_idx].dst,
 			mon->spm_max_vote);
 		}
 	}
@@ -1074,6 +1069,7 @@ static void calculate_spm_boost(struct memlat_mon *mon, unsigned int *max_memfre
 
 static void calculate_mon_sampling_freq(struct memlat_mon *mon)
 {
+	const struct dcvs_table *table;
 	struct cpu_stats *stats;
 	int cpu, max_cpu = cpumask_first(&mon->cpus);
 	u32 max_memfreq, max_cpufreq = 0, max_spm_cpufreq = 0, max_cpufreq_scaled = 0,
@@ -1113,11 +1109,13 @@ static void calculate_mon_sampling_freq(struct memlat_mon *mon)
 		}
 	}
 
-	max_memfreq = cpufreq_to_memfreq(mon, max_cpufreq);
+	/* Normal and SPM lookups must see the same length and rows. */
+	table = rcu_dereference(mon->map.active);
+	max_memfreq = dcvs_lookup(table, max_cpufreq);
 
 	if (mon->spm_enable_voting)
 		calculate_spm_boost(mon, &max_memfreq, max_spm_cpufreq, max_spm, max_miss,
-			max_cpu, max_cpufreq);
+			max_cpu, max_cpufreq, table);
 
 	max_memfreq = max(max_memfreq, mon->min_freq);
 	max_memfreq = min(max_memfreq, mon->max_freq);
@@ -1206,7 +1204,8 @@ static void memlat_update_work(struct work_struct *work)
 	if (!memlat_data->sampling_enabled)
 		return;
 
-	/* aggregate mons to calculate max freq per memlat_group */
+	/* A single read-side section for the whole sampling pass. */
+	rcu_read_lock();
 	for (grp = 0; grp < MAX_MEMLAT_GRPS; grp++) {
 		memlat_grp = memlat_data->groups[grp];
 		if (!memlat_grp)
@@ -1225,6 +1224,7 @@ static void memlat_update_work(struct work_struct *work)
 			apply_adaptive_freq(memlat_grp, &max_freqs[grp]);
 	}
 
+	rcu_read_unlock();
 	update_memlat_fp_vote(SAMPLING_VOTER, max_freqs);
 
 	for (grp = 0; grp < MAX_MEMLAT_GRPS; grp++) {
@@ -1414,49 +1414,6 @@ static int get_mask_and_mpidr_from_pdev(struct platform_device *pdev,
 }
 
 #define COREDEV_TBL_PROP	"qcom,cpufreq-memfreq-tbl"
-#define NUM_COLS		2
-static struct cpufreq_memfreq_map *init_cpufreq_memfreq_map(struct device *dev,
-							    struct device_node *of_node,
-							    u32 *cnt)
-{
-	int len, nf, i, j;
-	u32 data;
-	struct cpufreq_memfreq_map *tbl;
-	int ret;
-
-	if (!of_find_property(of_node, COREDEV_TBL_PROP, &len))
-		return NULL;
-	len /= sizeof(data);
-
-	if (len % NUM_COLS || len == 0)
-		return NULL;
-	nf = len / NUM_COLS;
-
-	tbl = devm_kzalloc(dev, (nf + 1) * sizeof(struct cpufreq_memfreq_map),
-			GFP_KERNEL);
-	if (!tbl)
-		return NULL;
-
-	for (i = 0, j = 0; i < nf; i++, j += 2) {
-		ret = of_property_read_u32_index(of_node, COREDEV_TBL_PROP,
-							j, &data);
-		if (ret < 0)
-			return NULL;
-		tbl[i].cpufreq_mhz = data / 1000;
-
-		ret = of_property_read_u32_index(of_node, COREDEV_TBL_PROP,
-							j + 1, &data);
-		if (ret < 0)
-			return NULL;
-		tbl[i].memfreq_khz = data;
-		pr_debug("Entry%d CPU:%u, Mem:%u\n", i, tbl[i].cpufreq_mhz,
-				tbl[i].memfreq_khz);
-	}
-	*cnt = nf;
-	tbl[i].cpufreq_mhz = 0;
-
-	return tbl;
-}
 
 static bool memlat_grps_and_mons_inited(void)
 {
@@ -1662,7 +1619,7 @@ static int configure_cpucp_mon(struct memlat_mon *mon)
 	}
 
 	ret = ops->freq_map(memlat_data->ph, grp->hw_type, mon->index,
-			    mon->freq_map_len, mon->freq_map);
+			    mon->map.boot->nr, mon->map.boot->rows);
 	if (ret < 0) {
 		pr_err("failed to configure freq_map for %s\n", of_node->name);
 		return ret;
@@ -2102,16 +2059,13 @@ static int memlat_mon_probe(struct platform_device *pdev)
 	if (of_get_child_count(of_node))
 		of_node = qcom_dcvs_get_ddr_child_node(of_node);
 
-	mon->freq_map = init_cpufreq_memfreq_map(dev, of_node,
-						 &mon->freq_map_len);
-	if (!mon->freq_map) {
-		dev_err(dev, "error importing cpufreq-memfreq table!\n");
-		ret = -EINVAL;
+	ret = dcvs_map_init(&mon->map, dev, of_node, COREDEV_TBL_PROP,
+			    memlat_grp->hw_type, false);
+	if (ret)
 		goto unlock_out;
-	}
 
-	mon->mon_min_freq = mon->min_freq = cpufreq_to_memfreq(mon, 0);
-	mon->mon_max_freq = mon->max_freq = cpufreq_to_memfreq(mon, U32_MAX);
+	mon->mon_min_freq = mon->min_freq = dcvs_lookup(mon->map.boot, 0);
+	mon->mon_max_freq = mon->max_freq = dcvs_lookup(mon->map.boot, U32_MAX);
 	mon->cur_freq = mon->min_freq;
 	mon->spm_max_vote = mon->min_freq;
 

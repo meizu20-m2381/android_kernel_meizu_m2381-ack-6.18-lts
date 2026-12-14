@@ -22,6 +22,7 @@
 #include <soc/qcom/dcvs.h>
 #include <soc/qcom/of_common.h>
 #include "dcvs_private.h"
+#include "dcvs-map.h"
 #include "trace-dcvs.h"
 
 static const char * const dcvs_hw_names[NUM_DCVS_HW_TYPES] = {
@@ -673,6 +674,24 @@ struct kobject *qcom_dcvs_kobject_get(enum dcvs_hw_type type)
 }
 EXPORT_SYMBOL(qcom_dcvs_kobject_get);
 
+bool dcvs_valid_target(enum dcvs_hw_type target, u32 freq)
+{
+	struct dcvs_hw *hw;
+	int i;
+
+	/* Pair with path probe publication before accessing the frequency table. */
+	if (!dcvs_data || !smp_load_acquire(&dcvs_data->inited) ||
+	    (unsigned int)target >= NUM_DCVS_HW_TYPES)
+		return false;
+	hw = dcvs_data->hw_devs[target];
+	if (!hw)
+		return false;
+	for (i = 0; i < hw->table_len; i++)
+		if (hw->freq_table[i] == freq)
+			return true;
+	return false;
+}
+
 int qcom_dcvs_hw_minmax_get(enum dcvs_hw_type hw_type, u32 *min, u32 *max)
 {
 	struct dcvs_hw *hw;
@@ -761,6 +780,7 @@ static int qcom_dcvs_dev_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct qcom_dcvs_data *data;
 	struct device *root;
+	int ret;
 
 	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
 	if (!data)
@@ -775,6 +795,11 @@ static int qcom_dcvs_dev_probe(struct platform_device *pdev)
 	put_device(root);
 	if (!data->kobj)
 		return -ENOMEM;
+	ret = sysfs_create_file(data->kobj, &reset_maps_attr.attr);
+	if (ret) {
+		kobject_put(data->kobj);
+		return ret;
+	}
 	dcvs_data = data;
 	return 0;
 }
@@ -1005,6 +1030,7 @@ static void qcom_dcvs_remove(struct platform_device *pdev)
 	switch (spec->type) {
 	case QCOM_DCVS_DEV:
 		of_platform_depopulate(dev);
+		sysfs_remove_file(dcvs_data->kobj, &reset_maps_attr.attr);
 		kobject_put(dcvs_data->kobj);
 		dcvs_data = NULL;
 		break;

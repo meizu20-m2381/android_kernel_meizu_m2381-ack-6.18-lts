@@ -36,7 +36,6 @@ static DEFINE_SPINLOCK(sample_irq_lock);
 static DEFINE_SPINLOCK(mon_irq_lock);
 static DEFINE_MUTEX(bwmon_lock);
 static struct workqueue_struct *bwmon_wq;
-static u32 get_dst_from_map(struct bw_hwmon *hw, u32 src_vote);
 
 struct qcom_bwmon_attr {
 	struct attribute	attr;
@@ -234,6 +233,26 @@ static ssize_t show_cur_freq(struct kobject *kobj,
 	return scnprintf(buf, PAGE_SIZE, "%u\n", node->cur_freqs[0].ib);
 }
 
+static ssize_t show_secondary_map(struct kobject *kobj, struct attribute *attr, char *buf)
+{
+	return dcvs_map_show(&to_hwmon_node(kobj)->hw->second_map, buf, false);
+}
+
+static ssize_t show_secondary_map_default(struct kobject *kobj, struct attribute *attr,
+					  char *buf)
+{
+	return dcvs_map_show(&to_hwmon_node(kobj)->hw->second_map, buf, true);
+}
+
+static ssize_t store_secondary_map(struct kobject *kobj, struct attribute *attr,
+				   const char *buf, size_t count)
+{
+	return dcvs_map_store(&to_hwmon_node(kobj)->hw->second_map, buf, count);
+}
+
+static BWMON_ATTR_RW(secondary_map);
+static BWMON_ATTR_RO(secondary_map_default);
+
 static ssize_t store_second_vote_limit(struct kobject *kobj,
 			struct attribute *attr, const char *buf,
 			size_t count)
@@ -418,6 +437,8 @@ static struct attribute *bwmon_attrs[] = {
 	&mbps_zones.attr,
 	&throttle_adj.attr,
 	&second_vote_limit.attr,
+	&secondary_map.attr,
+	&secondary_map_default.attr,
 	&use_sched_boost.attr,
 	&sched_boost_freq.attr,
 	&max_freq_max_mbps.attr,
@@ -453,7 +474,19 @@ static const struct sysfs_ops bwmon_sysfs_ops = {
 	.store	= attr_store,
 };
 
-ATTRIBUTE_GROUPS(bwmon);
+static umode_t bwmon_visible(struct kobject *kobj, struct attribute *attr, int index)
+{
+	if ((attr == &secondary_map.attr || attr == &secondary_map_default.attr) &&
+	    !to_hwmon_node(kobj)->hw->second_map.replay)
+		return 0;
+	return attr->mode;
+}
+
+static const struct attribute_group bwmon_group = {
+	.attrs = bwmon_attrs,
+	.is_visible = bwmon_visible,
+};
+__ATTRIBUTE_GROUPS(bwmon);
 
 static struct kobj_type bwmon_ktype = {
 	.sysfs_ops	= &bwmon_sysfs_ops,
@@ -765,20 +798,37 @@ static unsigned long get_bw_and_set_irq(struct hwmon_node *node,
 
 static u32 get_dst_from_map(struct bw_hwmon *hw, u32 src_vote)
 {
-	struct bwmon_second_map *map = hw->second_map;
-	u32 dst_vote = 0;
+	const struct dcvs_table *table;
 
-	if (!map)
-		goto out;
+	table = rcu_dereference_protected(hw->second_map.active,
+					  lockdep_is_held(&hw->node->update_lock));
+	return dcvs_lookup(table, src_vote);
+}
 
-	while (map->src_freq && map->src_freq < src_vote)
-		map++;
-	if (!map->src_freq)
-		map--;
-	dst_vote = map->dst_freq;
+/* A stable primary vote would otherwise skip the new secondary mapping. */
+static int replay_secondary(struct dcvs_map *map, const struct dcvs_table *next)
+{
+	struct bw_hwmon *hw = container_of(map, struct bw_hwmon, second_map);
+	struct hwmon_node *node = hw->node;
+	struct dcvs_freq *votes = node->cur_freqs;
+	u32 old = votes[1].ib, ib = dcvs_lookup(next, votes[0].ib);
+	int ret;
 
-out:
-	return dst_vote;
+	lockdep_assert_held(&node->update_lock);
+	if (!READ_ONCE(node->cur_sched_boost))
+		ib = min(ib, hw->second_vote_limit);
+	if (ib == old)
+		return 0;
+	votes[1].ib = ib;
+	ret = qcom_dcvs_update_votes(dev_name(hw->dev), votes, BIT(1), hw->dcvs_path);
+	if (ret < 0) {
+		/* sp_update changes the voter before committing the hardware. */
+		votes[1].ib = old;
+		if (qcom_dcvs_update_votes(dev_name(hw->dev), votes, BIT(1), hw->dcvs_path) < 0)
+			dev_err(hw->dev, "secondary vote rollback failed\n");
+		return ret;
+	}
+	return 0;
 }
 
 /*
@@ -816,7 +866,7 @@ static bool bwmon_update_cur_freq(struct hwmon_node *node)
 		node->cur_freqs[0].ib = new_freq.ib;
 		node->cur_freqs[0].ab = new_freq.ab;
 		if (hw->second_vote_supported) {
-			if (hw->second_map)
+			if (hw->second_map.boot)
 				node->cur_freqs[1].ib = get_dst_from_map(hw,
 								new_freq.ib);
 			else if (hw->second_dcvs_width)
@@ -1051,50 +1101,6 @@ static int configure_hwmon_node(struct bw_hwmon *hwmon)
 	spin_unlock_irqrestore(&list_lock, flags);
 
 	return 0;
-}
-
-#define SECOND_MAP_TBL	"qcom,secondary-map"
-#define NUM_COLS	2
-static struct bwmon_second_map *init_second_map(struct device *dev,
-						struct device_node *of_node)
-{
-	int len, nf, i, j;
-	u32 data;
-	struct bwmon_second_map *tbl;
-	int ret;
-
-	if (!of_find_property(of_node, SECOND_MAP_TBL, &len))
-		return NULL;
-	len /= sizeof(data);
-
-	if (len % NUM_COLS || len == 0)
-		return NULL;
-	nf = len / NUM_COLS;
-
-	tbl = devm_kzalloc(dev, (nf + 1) * sizeof(struct bwmon_second_map),
-			GFP_KERNEL);
-	if (!tbl)
-		return NULL;
-
-	for (i = 0, j = 0; i < nf; i++, j += 2) {
-		ret = of_property_read_u32_index(of_node, SECOND_MAP_TBL,
-							j, &data);
-		if (ret < 0)
-			return NULL;
-		tbl[i].src_freq = data;
-
-		ret = of_property_read_u32_index(of_node, SECOND_MAP_TBL,
-							j + 1, &data);
-		if (ret < 0)
-			return NULL;
-		tbl[i].dst_freq = data;
-		pr_debug("Entry%d src:%u, dst:%u\n", i, tbl[i].src_freq,
-				tbl[i].dst_freq);
-	}
-	tbl[i].src_freq = 0;
-
-	return tbl;
-
 }
 
 static int bwmon_pm_notifier(struct notifier_block *nb, unsigned long action,
@@ -2081,16 +2087,15 @@ static int qcom_bwmon_driver_probe(struct platform_device *pdev)
 		}
 		m->hw.second_dcvs_hw = second_hw;
 		if (of_find_property(of_node, "qcom,secondary-map", &ret)) {
-			m->hw.second_map = init_second_map(dev, of_node);
-			if (!m->hw.second_map) {
-				dev_err(dev, "error importing second map!\n");
-				return -EINVAL;
-			}
+			ret = dcvs_map_init(&m->hw.second_map, dev, of_node,
+					    "qcom,secondary-map", second_hw, true);
+			if (ret)
+				return ret;
 		}
 		ret = of_property_read_u32(tmp_of_node, "qcom,bus-width",
 					&m->hw.second_dcvs_width);
 		if (ret < 0 || !m->hw.second_dcvs_width) {
-			if (!m->hw.second_map) {
+			if (!m->hw.second_map.boot) {
 				dev_err(dev, "invalid sec hw width=%d, ret=%d\n",
 					m->hw.second_dcvs_width, ret);
 				return -EINVAL;
@@ -2137,9 +2142,13 @@ static int qcom_bwmon_driver_probe(struct platform_device *pdev)
 	node->cur_freqs[0].hw_type = dcvs_hw;
 	node->cur_freqs[1].hw_type = second_hw;
 	/* second vote only enabled by default if secondary map is present */
-	if (m->hw.second_map)
-		m->hw.second_vote_limit = get_dst_from_map(&m->hw, U32_MAX);
-
+	if (m->hw.second_map.boot) {
+		m->hw.second_vote_limit = dcvs_lookup(m->hw.second_map.boot, U32_MAX);
+		if (dcvs_hw == DCVS_LLCC && second_hw == DCVS_L3) {
+			m->hw.second_map.update_lock = &node->update_lock;
+			m->hw.second_map.replay = replay_secondary;
+		}
+	}
 
 	{
 		int cpu, cluster = -1;
