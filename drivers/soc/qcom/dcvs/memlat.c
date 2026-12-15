@@ -5,6 +5,7 @@
 
 #define pr_fmt(fmt) "qcom-memlat: " fmt
 
+#include <linux/jump_label.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of_platform.h>
@@ -55,6 +56,12 @@
 #define ADAPTIVE_DEF_ENTER_STALL_PCT	20U
 #define ADAPTIVE_DEF_EXIT_STALL_PCT	10U
 #define ADAPTIVE_DEF_ENTER_IPC_X1000	0U
+#define ADAPTIVE_DEF_EXIT_IPC_X1000	0U
+#define ADAPTIVE_DEF_PERF_IPM_CEIL	0U
+#define ADAPTIVE_PRIME_ENTER_STALL_PCT	0U
+#define ADAPTIVE_PRIME_EXIT_STALL_PCT	0U
+#define ADAPTIVE_PRIME_ENTER_IPC_X1000	1200U
+#define ADAPTIVE_PRIME_EXIT_IPC_X1000	1600U
 #define ADAPTIVE_DEF_UP_SAMPLES		2U
 #define ADAPTIVE_DEF_DOWN_SAMPLES	6U
 #define ADAPTIVE_LM_SRC_MHZ		1401U
@@ -149,7 +156,6 @@ struct cpu_stats {
 	u32				fe_stall_pct;
 	u32				be_stall_pct;
 	u32				ipm[MAX_MEMLAT_GRPS];
-	u32				miss_mpki_x100[MAX_MEMLAT_GRPS];
 	u32				wb_pct[MAX_MEMLAT_GRPS];
 	u32				spm[MAX_MEMLAT_GRPS];
 	u32				ipc_x1000;
@@ -162,6 +168,12 @@ struct cpu_stats {
 	bool				mem_stall_valid;
 };
 
+struct memlat_adaptive_cpu {
+	enum memlat_adaptive_state	state;
+	u32				up_streak;
+	u32				down_streak;
+};
+
 struct memlat_adaptive {
 	spinlock_t			lock;
 	u32				enable;
@@ -172,14 +184,23 @@ struct memlat_adaptive {
 	u32				enter_stall_pct;
 	u32				exit_stall_pct;
 	u32				enter_ipc_x1000;
+	u32				exit_ipc_x1000;
+	u32				perf_ipm_ceil;
 	u32				up_samples;
 	u32				down_samples;
+	u32				def_enter_stall_pct;
+	u32				def_exit_stall_pct;
+	u32				def_enter_ipc_x1000;
+	u32				def_exit_ipc_x1000;
+	struct memlat_adaptive_cpu	*cpu_states;
+	u32				num_cpu_states;
 	enum memlat_adaptive_state	state;
 	u32				up_streak;
 	u32				down_streak;
 	u64				samples_total;
 	u64				normal_votes;
 	u64				perf_votes;
+	u64				boosted_votes;
 	u64				enter_count;
 	u64				exit_count;
 	u64				low_miss_rejects;
@@ -187,10 +208,10 @@ struct memlat_adaptive {
 	u64				ipc_rejects;
 	int				last_trigger_cpu;
 	u32				last_ipm;
-	u32				last_mpki_x100;
 	u32				last_ipc_x1000;
 	u32				last_stall_pct;
 	u64				last_miss;
+	u64				last_inst;
 	u32				last_cpu_mhz;
 	u32				last_normal_freq;
 	u32				last_perf_freq;
@@ -331,8 +352,57 @@ static inline u64 read_amu_mem_stall(void)
 }
 #endif
 
+static DEFINE_STATIC_KEY_FALSE(memlat_telemetry_key);
+static DEFINE_MUTEX(memlat_telemetry_lock);
+static unsigned int memlat_telemetry_users;
+static bool memlat_telemetry_force;
+
+static inline u32 memlat_calc_mpki_x100(u64 miss, u64 inst)
+{
+	if (!inst)
+		return 0;
+	return (u32)min_t(u64, div64_u64(miss * 100000ULL, inst), U32_MAX);
+}
+
+static void memlat_telemetry_reset_amu_anchors(void)
+{
+	struct cpu_stats *stats;
+	unsigned long flags;
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		stats = per_cpu(sampling_stats, cpu);
+		if (!stats)
+			continue;
+		spin_lock_irqsave(&stats->ctrs_lock, flags);
+		stats->amu_stall_inited = false;
+		stats->mem_stall_delta = 0;
+		spin_unlock_irqrestore(&stats->ctrs_lock, flags);
+	}
+}
+
+static void memlat_telemetry_get_locked(void)
+{
+	if (memlat_telemetry_users == 0) {
+		memlat_telemetry_reset_amu_anchors();
+		static_branch_enable(&memlat_telemetry_key);
+	}
+	memlat_telemetry_users++;
+}
+
+static void memlat_telemetry_put_locked(void)
+{
+	if (WARN_ON_ONCE(memlat_telemetry_users == 0))
+		return;
+	memlat_telemetry_users--;
+	if (memlat_telemetry_users == 0)
+		static_branch_disable(&memlat_telemetry_key);
+}
+
 static inline void sample_amu_mem_stall(struct cpu_stats *stats, int cpu)
 {
+	if (!static_branch_unlikely(&memlat_telemetry_key))
+		return;
 	if (!cpumask_test_cpu(cpu, &memlat_data->amu_stall_cpus))
 		return;
 	stats->curr_amu_mem_stall = read_amu_mem_stall();
@@ -344,9 +414,18 @@ static inline void sample_amu_mem_stall(struct cpu_stats *stats, int cpu)
 
 static void memlat_adaptive_reset_state_locked(struct memlat_adaptive *a)
 {
+	u32 i;
+
 	a->state = ADAPTIVE_STATE_NORMAL;
 	a->up_streak = 0;
 	a->down_streak = 0;
+	if (a->cpu_states) {
+		for (i = 0; i < a->num_cpu_states; i++) {
+			a->cpu_states[i].state = ADAPTIVE_STATE_NORMAL;
+			a->cpu_states[i].up_streak = 0;
+			a->cpu_states[i].down_streak = 0;
+		}
+	}
 }
 
 static void memlat_adaptive_reset_all_locked(struct memlat_adaptive *a)
@@ -356,15 +435,18 @@ static void memlat_adaptive_reset_all_locked(struct memlat_adaptive *a)
 	a->exit_ipm = ADAPTIVE_DEF_EXIT_IPM;
 	a->min_miss = ADAPTIVE_DEF_MIN_MISS;
 	a->min_cpu_mhz = ADAPTIVE_DEF_MIN_CPU_MHZ;
-	a->enter_stall_pct = ADAPTIVE_DEF_ENTER_STALL_PCT;
-	a->exit_stall_pct = ADAPTIVE_DEF_EXIT_STALL_PCT;
-	a->enter_ipc_x1000 = ADAPTIVE_DEF_ENTER_IPC_X1000;
+	a->enter_stall_pct = a->def_enter_stall_pct;
+	a->exit_stall_pct = a->def_exit_stall_pct;
+	a->enter_ipc_x1000 = a->def_enter_ipc_x1000;
+	a->exit_ipc_x1000 = a->def_exit_ipc_x1000;
+	a->perf_ipm_ceil = ADAPTIVE_DEF_PERF_IPM_CEIL;
 	a->up_samples = ADAPTIVE_DEF_UP_SAMPLES;
 	a->down_samples = ADAPTIVE_DEF_DOWN_SAMPLES;
 	memlat_adaptive_reset_state_locked(a);
 	a->samples_total = 0;
 	a->normal_votes = 0;
 	a->perf_votes = 0;
+	a->boosted_votes = 0;
 	a->enter_count = 0;
 	a->exit_count = 0;
 	a->low_miss_rejects = 0;
@@ -372,14 +454,14 @@ static void memlat_adaptive_reset_all_locked(struct memlat_adaptive *a)
 	a->ipc_rejects = 0;
 	a->last_trigger_cpu = -1;
 	a->last_ipm = 0;
-	a->last_mpki_x100 = 0;
 	a->last_ipc_x1000 = 0;
 	a->last_stall_pct = 0;
 	a->last_miss = 0;
+	a->last_inst = 0;
 	a->last_cpu_mhz = 0;
 	a->last_normal_freq = 0;
 	a->last_perf_freq = 0;
-	a->last_voted_freq = 0;
+	WRITE_ONCE(a->last_voted_freq, 0);
 	a->last_stall_valid = false;
 }
 
@@ -575,6 +657,7 @@ static ssize_t store_adaptive_enable(struct kobject *kobj,
 {
 	struct memlat_mon *mon = to_memlat_mon(kobj);
 	bool val;
+	u32 old_en, new_en;
 	int ret;
 
 	if (!mon->adaptive_supported)
@@ -583,10 +666,18 @@ static ssize_t store_adaptive_enable(struct kobject *kobj,
 	if (ret < 0)
 		return ret;
 
+	new_en = val ? 1U : 0U;
+	mutex_lock(&memlat_telemetry_lock);
 	spin_lock(&mon->adaptive.lock);
-	WRITE_ONCE(mon->adaptive.enable, val ? 1U : 0U);
+	old_en = mon->adaptive.enable;
+	WRITE_ONCE(mon->adaptive.enable, new_en);
 	memlat_adaptive_reset_state_locked(&mon->adaptive);
 	spin_unlock(&mon->adaptive.lock);
+	if (!old_en && new_en)
+		memlat_telemetry_get_locked();
+	else if (old_en && !new_en)
+		memlat_telemetry_put_locked();
+	mutex_unlock(&memlat_telemetry_lock);
 
 	return count;
 }
@@ -597,6 +688,8 @@ static ssize_t show_adaptive_##field(struct kobject *kobj,		\
 {									\
 	struct memlat_mon *mon = to_memlat_mon(kobj);			\
 	u32 val;							\
+	if (!mon->adaptive_supported)					\
+		return -EOPNOTSUPP;					\
 	spin_lock(&mon->adaptive.lock);					\
 	val = mon->adaptive.field;					\
 	spin_unlock(&mon->adaptive.lock);				\
@@ -638,6 +731,10 @@ show_adaptive_attr(exit_stall_pct);
 store_adaptive_attr(exit_stall_pct, 0U, 100U);
 show_adaptive_attr(enter_ipc_x1000);
 store_adaptive_attr(enter_ipc_x1000, 0U, 10000U);
+show_adaptive_attr(exit_ipc_x1000);
+store_adaptive_attr(exit_ipc_x1000, 0U, 10000U);
+show_adaptive_attr(perf_ipm_ceil);
+store_adaptive_attr(perf_ipm_ceil, 0U, 20000000U);
 show_adaptive_attr(up_samples);
 store_adaptive_attr(up_samples, 1U, 100U);
 show_adaptive_attr(down_samples);
@@ -648,6 +745,7 @@ static ssize_t store_adaptive_reset(struct kobject *kobj,
 				    size_t count)
 {
 	struct memlat_mon *mon = to_memlat_mon(kobj);
+	u32 old_en;
 	int ret;
 
 	if (!mon->adaptive_supported)
@@ -655,9 +753,14 @@ static ssize_t store_adaptive_reset(struct kobject *kobj,
 	if (memchr(buf, 0, count) || !sysfs_streq(buf, "1"))
 		return -EINVAL;
 
+	mutex_lock(&memlat_telemetry_lock);
 	spin_lock(&mon->adaptive.lock);
+	old_en = mon->adaptive.enable;
 	memlat_adaptive_reset_all_locked(&mon->adaptive);
 	spin_unlock(&mon->adaptive.lock);
+	if (old_en)
+		memlat_telemetry_put_locked();
+	mutex_unlock(&memlat_telemetry_lock);
 
 	ret = dcvs_map_reset(&mon->perf_map);
 	return ret ? ret : count;
@@ -681,7 +784,7 @@ static ssize_t show_adaptive_stats(struct kobject *kobj,
 	return sysfs_emit(buf,
 		"enable=%u state=%s up_streak=%u/%u down_streak=%u/%u\n"
 		"stall_src=%s last_stall_valid=%u\n"
-		"samples_total=%llu normal_votes=%llu perf_votes=%llu\n"
+		"samples_total=%llu normal_votes=%llu perf_votes=%llu boosted_votes=%llu\n"
 		"enter_count=%llu exit_count=%llu\n"
 		"low_miss_rejects=%llu stall_rejects=%llu ipc_rejects=%llu\n"
 		"last_reason=%s last_cpu=%d last_cpu_mhz=%u\n"
@@ -694,13 +797,16 @@ static ssize_t show_adaptive_stats(struct kobject *kobj,
 		memlat_stall_src_names[memlat_data->stall_src],
 		snap.last_stall_valid ? 1U : 0U,
 		snap.samples_total, snap.normal_votes, snap.perf_votes,
+		snap.boosted_votes,
 		snap.enter_count, snap.exit_count,
 		snap.low_miss_rejects, snap.stall_rejects, snap.ipc_rejects,
 		memlat_reason_names[reason],
 		snap.last_trigger_cpu, snap.last_cpu_mhz,
-		snap.last_miss, snap.last_ipm, snap.last_mpki_x100,
+		snap.last_miss, snap.last_ipm,
+		memlat_calc_mpki_x100(snap.last_miss, snap.last_inst),
 		snap.last_ipc_x1000, snap.last_stall_pct,
-		snap.last_normal_freq, snap.last_perf_freq, snap.last_voted_freq);
+		snap.last_normal_freq, snap.last_perf_freq,
+		READ_ONCE(mon->adaptive.last_voted_freq));
 }
 
 static ssize_t show_pressure_stats(struct kobject *kobj,
@@ -734,11 +840,19 @@ static ssize_t show_pressure_stats(struct kobject *kobj,
 		cyc = stats->delta.common_ctrs[CYC_IDX];
 		miss = stats->delta.grp_ctrs[hw][MISS_IDX];
 		ipm = stats->ipm[hw];
-		mpki = stats->miss_mpki_x100[hw];
-		ipc = stats->ipc_x1000;
-		stall_pct = stats->mem_stall_pct;
-		stall_valid = stats->mem_stall_valid;
 		spin_unlock_irqrestore(&stats->ctrs_lock, flags);
+
+		mpki = memlat_calc_mpki_x100(miss, inst);
+		if (static_branch_unlikely(&memlat_telemetry_key)) {
+			ipc = READ_ONCE(stats->ipc_x1000);
+			stall_pct = READ_ONCE(stats->mem_stall_pct);
+			stall_valid = READ_ONCE(stats->mem_stall_valid);
+		} else {
+			ipc = cyc ? (u32)min_t(u64, div64_u64(inst * 1000ULL, cyc),
+					       U32_MAX) : 0;
+			stall_pct = 0;
+			stall_valid = false;
+		}
 
 		len += sysfs_emit_at(buf, len,
 				     "%d\t%u\t%llu\t%llu\t%llu\t%u\t%u\t%u\t%u\t%u\n",
@@ -1117,11 +1231,48 @@ MEMLAT_ATTR_RW(adaptive_min_cpu_mhz);
 MEMLAT_ATTR_RW(adaptive_enter_stall_pct);
 MEMLAT_ATTR_RW(adaptive_exit_stall_pct);
 MEMLAT_ATTR_RW(adaptive_enter_ipc_x1000);
+MEMLAT_ATTR_RW(adaptive_exit_ipc_x1000);
+MEMLAT_ATTR_RW(adaptive_perf_ipm_ceil);
 MEMLAT_ATTR_RW(adaptive_up_samples);
 MEMLAT_ATTR_RW(adaptive_down_samples);
 MEMLAT_ATTR_RO(adaptive_stats);
 MEMLAT_ATTR_WO(adaptive_reset);
 MEMLAT_ATTR_RO(pressure_stats);
+
+static ssize_t show_telemetry_enable(struct kobject *kobj,
+				     struct attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n",
+			  static_branch_unlikely(&memlat_telemetry_key) ? 1U : 0U);
+}
+
+static ssize_t store_telemetry_enable(struct kobject *kobj,
+				      struct attribute *attr, const char *buf,
+				      size_t count)
+{
+	bool val;
+	int ret;
+
+	ret = kstrtobool(buf, &val);
+	if (ret < 0)
+		return ret;
+
+	if (val && (!memlat_data || !memlat_data->sampling_enabled))
+		return -EAGAIN;
+
+	mutex_lock(&memlat_telemetry_lock);
+	if (val && !memlat_telemetry_force) {
+		memlat_telemetry_force = true;
+		memlat_telemetry_get_locked();
+	} else if (!val && memlat_telemetry_force) {
+		memlat_telemetry_force = false;
+		memlat_telemetry_put_locked();
+	}
+	mutex_unlock(&memlat_telemetry_lock);
+
+	return count;
+}
+MEMLAT_ATTR_RW(telemetry_enable);
 
 static struct attribute *memlat_settings_attrs[] = {
 	&sample_ms.attr,
@@ -1129,6 +1280,7 @@ static struct attribute *memlat_settings_attrs[] = {
 	&cpucp_log_level.attr,
 	&flush_cpucp_log.attr,
 	&hlos_cpucp_offset.attr,
+	&telemetry_enable.attr,
 	NULL,
 };
 
@@ -1169,6 +1321,8 @@ static struct attribute *memlat_mon_attrs[] = {
 	&adaptive_enter_stall_pct.attr,
 	&adaptive_exit_stall_pct.attr,
 	&adaptive_enter_ipc_x1000.attr,
+	&adaptive_exit_ipc_x1000.attr,
+	&adaptive_perf_ipm_ceil.attr,
 	&adaptive_up_samples.attr,
 	&adaptive_down_samples.attr,
 	&adaptive_stats.attr,
@@ -1236,6 +1390,8 @@ static bool is_adaptive_attr(struct attribute *attr)
 	       attr == &adaptive_enter_stall_pct.attr ||
 	       attr == &adaptive_exit_stall_pct.attr ||
 	       attr == &adaptive_enter_ipc_x1000.attr ||
+	       attr == &adaptive_exit_ipc_x1000.attr ||
+	       attr == &adaptive_perf_ipm_ceil.attr ||
 	       attr == &adaptive_up_samples.attr ||
 	       attr == &adaptive_down_samples.attr ||
 	       attr == &adaptive_stats.attr ||
@@ -1344,12 +1500,8 @@ static void calculate_sampling_stats(void)
 
 		{
 			u64 cyc = delta->common_ctrs[CYC_IDX];
-			u64 inst = delta->common_ctrs[INST_IDX];
 
 			stats->freq_mhz = delta_us > 0 ? cyc / delta_us : 0;
-			stats->ipc_x1000 = cyc ?
-				(u32)min_t(u64, div64_u64(inst * 1000ULL, cyc),
-					   U32_MAX) : 0;
 			if (!memlat_data->common_ev_ids[FE_STALL_IDX])
 				stats->fe_stall_pct = 100;
 			else
@@ -1361,38 +1513,34 @@ static void calculate_sampling_stats(void)
 				stats->be_stall_pct = cyc ? mult_frac(100,
 						delta->common_ctrs[BE_STALL_IDX], cyc) : 0;
 
-			if (memlat_data->stall_src == STALL_SRC_DT_PMU) {
-				stats->mem_stall_delta = delta->common_ctrs[BE_STALL_IDX];
-				stats->mem_stall_pct = cyc ?
-					min(100U, (u32)div64_u64(stats->mem_stall_delta * 100ULL,
-								 cyc)) : 0;
-				stats->mem_stall_valid = true;
-			} else if (cpumask_test_cpu(cpu, &memlat_data->amu_stall_cpus)) {
-				if (stats->amu_stall_inited &&
-				    stats->curr_amu_mem_stall >= stats->prev_amu_mem_stall)
+			if (static_branch_unlikely(&memlat_telemetry_key)) {
+				if (memlat_data->stall_src == STALL_SRC_DT_PMU) {
 					stats->mem_stall_delta =
-						stats->curr_amu_mem_stall -
-						stats->prev_amu_mem_stall;
-				else
+						delta->common_ctrs[BE_STALL_IDX];
+					WRITE_ONCE(stats->mem_stall_valid, true);
+				} else if (cpumask_test_cpu(cpu, &memlat_data->amu_stall_cpus)) {
+					if (stats->amu_stall_inited &&
+					    stats->curr_amu_mem_stall >= stats->prev_amu_mem_stall)
+						stats->mem_stall_delta =
+							stats->curr_amu_mem_stall -
+							stats->prev_amu_mem_stall;
+					else
+						stats->mem_stall_delta = 0;
+					stats->prev_amu_mem_stall = stats->curr_amu_mem_stall;
+					if (stats->mem_stall_delta > 0)
+						stats->amu_stall_nonzero = true;
+					WRITE_ONCE(stats->mem_stall_valid,
+						   stats->amu_stall_nonzero);
+				} else {
 					stats->mem_stall_delta = 0;
-				stats->prev_amu_mem_stall = stats->curr_amu_mem_stall;
-				if (stats->mem_stall_delta > 0)
-					stats->amu_stall_nonzero = true;
-				stats->mem_stall_pct = cyc ?
-					min(100U, (u32)div64_u64(stats->mem_stall_delta * 100ULL,
-								 cyc)) : 0;
-				stats->mem_stall_valid = stats->amu_stall_nonzero;
-			} else {
-				stats->mem_stall_delta = 0;
-				stats->mem_stall_pct = 0;
-				stats->mem_stall_valid = false;
+					WRITE_ONCE(stats->mem_stall_valid, false);
+				}
 			}
 		}
 		for (grp = 0; grp < MAX_MEMLAT_GRPS; grp++) {
 			memlat_grp = memlat_data->groups[grp];
 			if (!memlat_grp) {
 				stats->ipm[grp] = 0;
-				stats->miss_mpki_x100[grp] = 0;
 				stats->wb_pct[grp] = 0;
 				continue;
 			}
@@ -1400,11 +1548,6 @@ static void calculate_sampling_stats(void)
 			if (delta->grp_ctrs[grp][MISS_IDX])
 				stats->ipm[grp] /=
 					delta->grp_ctrs[grp][MISS_IDX];
-			stats->miss_mpki_x100[grp] = delta->common_ctrs[INST_IDX] ?
-				(u32)min_t(u64,
-					   div64_u64(delta->grp_ctrs[grp][MISS_IDX] * 100000ULL,
-						     delta->common_ctrs[INST_IDX]),
-					   U32_MAX) : 0;
 
 			stats->spm[grp] = delta->common_ctrs[BE_STALL_IDX];
 			if ((grp == DCVS_DDR) && (delta->grp_ctrs[DCVS_L3][MISS_IDX]))
@@ -1437,6 +1580,22 @@ static void calculate_sampling_stats(void)
 		spin_unlock(&stats->ctrs_lock);
 	}
 	local_irq_restore(flags);
+
+	if (static_branch_unlikely(&memlat_telemetry_key)) {
+		for_each_possible_cpu(cpu) {
+			u64 cyc, inst, stall;
+
+			stats = per_cpu(sampling_stats, cpu);
+			cyc = stats->delta.common_ctrs[CYC_IDX];
+			inst = stats->delta.common_ctrs[INST_IDX];
+			stall = stats->mem_stall_delta;
+			WRITE_ONCE(stats->ipc_x1000, cyc ?
+				   (u32)min_t(u64, div64_u64(inst * 1000ULL, cyc),
+					      U32_MAX) : 0);
+			WRITE_ONCE(stats->mem_stall_pct, cyc ?
+				   min(100U, (u32)div64_u64(stall * 100ULL, cyc)) : 0);
+		}
+	}
 }
 
 static inline void set_higher_freq(int *max_cpu, int cpu, u32 *max_cpufreq,
@@ -1549,225 +1708,310 @@ static void calculate_spm_boost(struct memlat_mon *mon, unsigned int *max_memfre
 	}
 }
 
-struct memlat_adaptive_cfg {
-	u32 enter_ipm;
-	u32 exit_ipm;
-	u32 min_miss;
-	u32 min_cpu_mhz;
-	u32 enter_stall_pct;
-	u32 exit_stall_pct;
-	u32 enter_ipc_x1000;
-};
+static void memlat_adaptive_step_cpu(struct memlat_adaptive_cpu *cs,
+				     bool cpu_enter, bool cpu_hold,
+				     u32 up_samples, u32 down_samples)
+{
+	if (cs->state == ADAPTIVE_STATE_NORMAL) {
+		if (cpu_enter) {
+			cs->up_streak++;
+			cs->down_streak = 0;
+			if (cs->up_streak >= up_samples) {
+				cs->state = ADAPTIVE_STATE_PERF;
+				cs->up_streak = 0;
+			}
+		} else {
+			cs->up_streak = 0;
+		}
+	} else {
+		if (cpu_hold || cpu_enter) {
+			cs->down_streak = 0;
+		} else {
+			cs->down_streak++;
+			cs->up_streak = 0;
+			if (cs->down_streak >= down_samples) {
+				cs->state = ADAPTIVE_STATE_NORMAL;
+				cs->down_streak = 0;
+			}
+		}
+	}
+}
 
 static void calculate_mon_sampling_freq(struct memlat_mon *mon)
 {
-	const struct dcvs_table *table, *normal_table, *perf_table;
+	const struct dcvs_table *table, *normal_table, *perf_table = NULL;
 	struct cpu_stats *stats;
 	int cpu, max_cpu = cpumask_first(&mon->cpus), trig_cpu = -1;
 	u32 max_memfreq, normal_freq, perf_freq = 0, pre_spm_freq;
 	u32 max_cpufreq = 0, max_spm_cpufreq = 0, max_cpufreq_scaled = 0;
 	u32 ipm_diff, max_spm = 0;
 	u32 hw = mon->memlat_grp->hw_type;
-	u64 max_miss = 0, trig_miss = 0;
+	u64 max_miss = 0, trig_miss = 0, trig_inst = 0;
 	u32 trig_ipm = U32_MAX, trig_mpki = 0, trig_ipc = 0, trig_stall = 0, trig_mhz = 0;
 	bool trig_stall_valid = false;
 	bool wb_or_compute = false;
 	bool adaptive_on = mon->adaptive_supported &&
-			   unlikely(READ_ONCE(mon->adaptive.enable));
-	bool enter_hit = false, hold_hit = false;
-	bool saw_low_miss_reject = false, saw_stall_reject = false, saw_ipc_reject = false;
+			   static_branch_unlikely(&memlat_telemetry_key) &&
+			   READ_ONCE(mon->adaptive.enable);
 	enum memlat_vote_reason reason = MEMLAT_VOTE_FLOOR;
 	enum memlat_adaptive_state cur_state = ADAPTIVE_STATE_NORMAL;
-	struct memlat_adaptive_cfg cfg;
 
 	if (hw >= NUM_DCVS_HW_TYPES)
 		return;
 
+	normal_table = rcu_dereference(mon->map.active);
+	table = normal_table;
+
 	if (adaptive_on) {
-		spin_lock(&mon->adaptive.lock);
-		adaptive_on = !!mon->adaptive.enable;
-		cfg.enter_ipm = mon->adaptive.enter_ipm;
-		cfg.exit_ipm = max(mon->adaptive.enter_ipm, mon->adaptive.exit_ipm);
-		cfg.min_miss = mon->adaptive.min_miss;
-		cfg.min_cpu_mhz = mon->adaptive.min_cpu_mhz;
-		cfg.enter_stall_pct = mon->adaptive.enter_stall_pct;
-		cfg.exit_stall_pct = min(mon->adaptive.enter_stall_pct,
-					 mon->adaptive.exit_stall_pct);
-		cfg.enter_ipc_x1000 = mon->adaptive.enter_ipc_x1000;
-		spin_unlock(&mon->adaptive.lock);
-	}
+		struct memlat_adaptive *a = &mon->adaptive;
+		u32 enter_ipm, exit_ipm, min_miss, min_cpu_mhz;
+		u32 enter_stall, exit_stall, enter_ipc, exit_ipc, perf_ipm_ceil;
+		u32 up_samples, down_samples;
+		u32 adaptive_max_freq = mon->min_freq;
+		u32 normal_max_freq = mon->min_freq;
+		u32 perf_max_freq = mon->min_freq;
+		u32 max_up_streak = 0, max_down_streak = 0;
+		bool any_perf = false, any_enter = false;
+		bool saw_low_miss = false, saw_stall = false, saw_ipc = false;
+		int perf_dom_cpu = -1;
+		u32 perf_dom_freq = 0;
 
-	for_each_cpu(cpu, &mon->cpus) {
-		stats = per_cpu(sampling_stats, cpu);
-		/* these are max of any CPU (for SPM algo) */
-		max_miss = max(stats->delta.grp_ctrs[hw][MISS_IDX], max_miss);
-		max_spm_cpufreq = max(stats->freq_mhz, max_spm_cpufreq);
-		if (mon->is_compute || (stats->wb_pct[hw] >= mon->wb_pct_thres
-		    && stats->ipm[hw] <= mon->wb_filter_ipm)) {
-			if (stats->freq_mhz > max_cpufreq)
-				wb_or_compute = true;
-			set_higher_freq(&max_cpu, cpu, &max_cpufreq,
-					stats->freq_mhz);
-		} else if (stats->ipm[hw] <= mon->ipm_ceil) {
-			ipm_diff = mon->ipm_ceil - stats->ipm[hw];
-			max_cpufreq_scaled = stats->freq_mhz;
-			if (mon->spm_enable_voting && stats->freq_mhz >= SPM_CPU_FREQ_IGN)
-				max_spm = max(stats->spm[hw], max_spm);
-			if (mon->freq_scale_pct &&
-			    (stats->freq_mhz > mon->freq_scale_floor_mhz &&
-			     stats->freq_mhz < mon->freq_scale_ceil_mhz) &&
-			    (stats->fe_stall_pct >= mon->fe_stall_floor ||
-			     stats->be_stall_pct >= mon->be_stall_floor)) {
-				max_cpufreq_scaled += (stats->freq_mhz * ipm_diff *
-					mon->freq_scale_pct) / (mon->ipm_ceil * 100);
-				max_cpufreq_scaled = min(mon->freq_scale_ceil_mhz,
-							 max_cpufreq_scaled);
-			}
-			if (max_cpufreq_scaled > max_cpufreq)
-				wb_or_compute = false;
-			set_higher_freq(&max_cpu, cpu, &max_cpufreq,
-					max_cpufreq_scaled);
-		}
+		perf_table = rcu_dereference(mon->perf_map.active);
+		spin_lock(&a->lock);
+		if (a->enable && a->cpu_states) {
+			enter_ipm = a->enter_ipm;
+			exit_ipm = max(a->enter_ipm, a->exit_ipm);
+			min_miss = a->min_miss;
+			min_cpu_mhz = a->min_cpu_mhz;
+			enter_stall = a->enter_stall_pct;
+			exit_stall = min(a->enter_stall_pct, a->exit_stall_pct);
+			enter_ipc = a->enter_ipc_x1000;
+			exit_ipc = a->exit_ipc_x1000 ?
+				   max(a->enter_ipc_x1000, a->exit_ipc_x1000) : 0;
+			perf_ipm_ceil = a->perf_ipm_ceil ?
+					a->perf_ipm_ceil :
+					max(mon->ipm_ceil, exit_ipm);
+			up_samples = a->up_samples;
+			down_samples = a->down_samples;
 
-		if (adaptive_on && stats->delta.common_ctrs[INST_IDX] > 0 &&
-		    stats->freq_mhz >= cfg.min_cpu_mhz &&
-		    stats->ipm[hw] <= mon->ipm_ceil) {
-			u64 miss = stats->delta.grp_ctrs[hw][MISS_IDX];
-			u32 ipm = stats->ipm[hw];
-			u32 stall = stats->mem_stall_pct;
-			u32 ipc = stats->ipc_x1000;
-			bool stall_ok_hw = stats->mem_stall_valid;
+			for_each_cpu(cpu, &mon->cpus) {
+				struct memlat_adaptive_cpu *cs;
+				u32 cpu_scaled = 0;
+				u32 cpu_norm_vote = mon->min_freq;
+				u32 cpu_perf_vote = mon->min_freq;
+				u32 cpu_vote;
+				bool cpu_wb = false;
+				bool cpu_enter = false, cpu_hold = false;
+				u64 miss, inst;
+				u32 ipm, ipc, stall_pct;
+				bool stall_valid;
 
-			if (ipm <= cfg.enter_ipm) {
-				if (miss < cfg.min_miss) {
-					saw_low_miss_reject = true;
-				} else if (cfg.enter_stall_pct && stall_ok_hw &&
-					   stall < cfg.enter_stall_pct) {
-					saw_stall_reject = true;
-				} else if (cfg.enter_ipc_x1000 &&
-					   ipc > cfg.enter_ipc_x1000) {
-					saw_ipc_reject = true;
-				} else {
-					enter_hit = true;
-					if (trig_cpu < 0 || ipm < trig_ipm ||
-					    (ipm == trig_ipm && miss > trig_miss)) {
+				stats = per_cpu(sampling_stats, cpu);
+				miss = stats->delta.grp_ctrs[hw][MISS_IDX];
+				inst = stats->delta.common_ctrs[INST_IDX];
+				ipm = stats->ipm[hw];
+				ipc = READ_ONCE(stats->ipc_x1000);
+				stall_pct = READ_ONCE(stats->mem_stall_pct);
+				stall_valid = READ_ONCE(stats->mem_stall_valid);
+
+				max_miss = max(miss, max_miss);
+				max_spm_cpufreq = max(stats->freq_mhz, max_spm_cpufreq);
+
+				if (mon->is_compute || (stats->wb_pct[hw] >= mon->wb_pct_thres &&
+				    ipm <= mon->wb_filter_ipm)) {
+					cpu_scaled = stats->freq_mhz;
+					cpu_wb = true;
+					if (cpu_scaled > max_cpufreq)
+						wb_or_compute = true;
+					set_higher_freq(&max_cpu, cpu, &max_cpufreq, cpu_scaled);
+				} else if (ipm <= mon->ipm_ceil) {
+					ipm_diff = mon->ipm_ceil - ipm;
+					cpu_scaled = stats->freq_mhz;
+					if (mon->spm_enable_voting &&
+					    stats->freq_mhz >= SPM_CPU_FREQ_IGN)
+						max_spm = max(stats->spm[hw], max_spm);
+					if (mon->freq_scale_pct &&
+					    (stats->freq_mhz > mon->freq_scale_floor_mhz &&
+					     stats->freq_mhz < mon->freq_scale_ceil_mhz) &&
+					    (stats->fe_stall_pct >= mon->fe_stall_floor ||
+					     stats->be_stall_pct >= mon->be_stall_floor)) {
+						cpu_scaled += (stats->freq_mhz * ipm_diff *
+							mon->freq_scale_pct) /
+							(mon->ipm_ceil * 100);
+						cpu_scaled = min(mon->freq_scale_ceil_mhz,
+								 cpu_scaled);
+					}
+					if (cpu_scaled > max_cpufreq)
+						wb_or_compute = false;
+					set_higher_freq(&max_cpu, cpu, &max_cpufreq, cpu_scaled);
+				}
+
+				if (cpu_scaled)
+					cpu_norm_vote = dcvs_lookup(normal_table, cpu_scaled);
+				normal_max_freq = max(normal_max_freq, cpu_norm_vote);
+
+				if (inst > 0 && stats->freq_mhz >= min_cpu_mhz && !cpu_wb) {
+					if (ipm <= enter_ipm && miss < min_miss) {
+						saw_low_miss = true;
+					} else if (ipm <= enter_ipm && enter_stall &&
+						   stall_valid && stall_pct < enter_stall) {
+						saw_stall = true;
+					} else if (ipm <= enter_ipm && enter_ipc &&
+						   ipc > enter_ipc) {
+						saw_ipc = true;
+					} else if (ipm <= enter_ipm) {
+						cpu_enter = true;
+						any_enter = true;
+					}
+					if (ipm <= exit_ipm && miss >= min_miss &&
+					    (!exit_stall || !stall_valid ||
+					     stall_pct >= exit_stall) &&
+					    (!exit_ipc || ipc <= exit_ipc))
+						cpu_hold = true;
+				}
+
+				cs = &a->cpu_states[cpu];
+				memlat_adaptive_step_cpu(cs, cpu_enter, cpu_hold,
+							 up_samples, down_samples);
+
+				max_up_streak = max(max_up_streak, cs->up_streak);
+				max_down_streak = max(max_down_streak, cs->down_streak);
+
+				if (cs->state == ADAPTIVE_STATE_PERF &&
+				    !cpu_wb && ipm <= perf_ipm_ceil &&
+				    stats->freq_mhz) {
+					u32 perf_mhz = cpu_scaled ? cpu_scaled : stats->freq_mhz;
+
+					cpu_perf_vote = dcvs_lookup(perf_table, perf_mhz);
+					any_perf = true;
+					cpu_vote = cpu_perf_vote;
+					perf_max_freq = max(perf_max_freq, cpu_perf_vote);
+					if (cpu_perf_vote > perf_dom_freq ||
+					    (cpu_perf_vote == perf_dom_freq &&
+					     (perf_dom_cpu < 0 || ipm < trig_ipm))) {
+						perf_dom_freq = cpu_perf_vote;
+						perf_dom_cpu = cpu;
 						trig_cpu = cpu;
 						trig_ipm = ipm;
 						trig_miss = miss;
-						trig_mpki = stats->miss_mpki_x100[hw];
+						trig_inst = inst;
 						trig_ipc = ipc;
-						trig_stall = stall;
-						trig_stall_valid = stall_ok_hw;
+						trig_stall = stall_pct;
+						trig_stall_valid = stall_valid;
 						trig_mhz = stats->freq_mhz;
 					}
+				} else {
+					cpu_vote = cpu_norm_vote;
 				}
+
+				adaptive_max_freq = max(adaptive_max_freq, cpu_vote);
 			}
-			if (miss >= cfg.min_miss && ipm <= cfg.exit_ipm &&
-			    (!cfg.exit_stall_pct || !stall_ok_hw ||
-			     stall >= cfg.exit_stall_pct)) {
-				hold_hit = true;
-				if (trig_cpu < 0) {
-					trig_cpu = cpu;
-					trig_ipm = ipm;
-					trig_miss = miss;
-					trig_mpki = stats->miss_mpki_x100[hw];
-					trig_ipc = ipc;
-					trig_stall = stall;
-					trig_stall_valid = stall_ok_hw;
-					trig_mhz = stats->freq_mhz;
-				}
-			}
-		}
-	}
 
-	/* Normal and SPM lookups must see the same length and rows. */
-	normal_table = rcu_dereference(mon->map.active);
-	table = normal_table;
-	normal_freq = dcvs_lookup(normal_table, max_cpufreq);
-	max_memfreq = normal_freq;
-
-	if (max_cpufreq)
-		reason = wb_or_compute ? MEMLAT_VOTE_COMPUTE_WB : MEMLAT_VOTE_NORMAL_IPM;
-
-	if (adaptive_on) {
-		perf_table = rcu_dereference(mon->perf_map.active);
-		perf_freq = max_cpufreq ? dcvs_lookup(perf_table, max_cpufreq) : normal_freq;
-
-		if (trig_cpu < 0) {
-			stats = per_cpu(sampling_stats, max_cpu);
-			trig_cpu = max_cpu;
-			trig_ipm = stats->ipm[hw];
-			trig_miss = stats->delta.grp_ctrs[hw][MISS_IDX];
-			trig_mpki = stats->miss_mpki_x100[hw];
-			trig_ipc = stats->ipc_x1000;
-			trig_stall = stats->mem_stall_pct;
-			trig_stall_valid = stats->mem_stall_valid;
-			trig_mhz = stats->freq_mhz;
-		}
-
-		spin_lock(&mon->adaptive.lock);
-		if (mon->adaptive.enable) {
-			struct memlat_adaptive *a = &mon->adaptive;
+			normal_freq = normal_max_freq;
+			perf_freq = any_perf ? perf_max_freq : normal_max_freq;
+			max_memfreq = adaptive_max_freq;
 
 			a->samples_total++;
-			if (!enter_hit) {
-				if (saw_low_miss_reject)
+			if (!any_enter && !any_perf) {
+				if (saw_low_miss)
 					a->low_miss_rejects++;
-				else if (saw_stall_reject)
+				else if (saw_stall)
 					a->stall_rejects++;
-				else if (saw_ipc_reject)
+				else if (saw_ipc)
 					a->ipc_rejects++;
 			}
 
-			if (a->state == ADAPTIVE_STATE_NORMAL) {
-				if (enter_hit) {
-					a->up_streak++;
-					a->down_streak = 0;
-					if (a->up_streak >= a->up_samples) {
-						a->state = ADAPTIVE_STATE_PERF;
-						a->up_streak = 0;
-						a->enter_count++;
-					}
-				} else {
-					a->up_streak = 0;
-				}
-			} else {
-				if (hold_hit || enter_hit) {
-					a->down_streak = 0;
-				} else {
-					a->down_streak++;
-					a->up_streak = 0;
-					if (a->down_streak >= a->down_samples) {
-						a->state = ADAPTIVE_STATE_NORMAL;
-						a->down_streak = 0;
-						a->exit_count++;
-					}
-				}
-			}
-
-			cur_state = a->state;
-			if (cur_state == ADAPTIVE_STATE_PERF && max_cpufreq) {
-				table = perf_table;
-				max_memfreq = perf_freq;
+			if (any_perf) {
+				if (a->state == ADAPTIVE_STATE_NORMAL)
+					a->enter_count++;
+				a->state = ADAPTIVE_STATE_PERF;
 				a->perf_votes++;
-				reason = MEMLAT_VOTE_ADAPTIVE_PERF;
+				if (max_memfreq > normal_freq) {
+					a->boosted_votes++;
+					table = perf_table;
+					reason = MEMLAT_VOTE_ADAPTIVE_PERF;
+				} else if (max_cpufreq) {
+					reason = wb_or_compute ?
+						MEMLAT_VOTE_COMPUTE_WB : MEMLAT_VOTE_NORMAL_IPM;
+				}
 			} else {
+				if (a->state == ADAPTIVE_STATE_PERF)
+					a->exit_count++;
+				a->state = ADAPTIVE_STATE_NORMAL;
 				a->normal_votes++;
+				if (max_cpufreq)
+					reason = wb_or_compute ?
+						MEMLAT_VOTE_COMPUTE_WB : MEMLAT_VOTE_NORMAL_IPM;
 			}
+			a->up_streak = max_up_streak;
+			a->down_streak = max_down_streak;
+			cur_state = a->state;
 
+			if (trig_cpu < 0) {
+				stats = per_cpu(sampling_stats, max_cpu);
+				trig_cpu = max_cpu;
+				trig_ipm = stats->ipm[hw];
+				trig_miss = stats->delta.grp_ctrs[hw][MISS_IDX];
+				trig_inst = stats->delta.common_ctrs[INST_IDX];
+				trig_ipc = READ_ONCE(stats->ipc_x1000);
+				trig_stall = READ_ONCE(stats->mem_stall_pct);
+				trig_stall_valid = READ_ONCE(stats->mem_stall_valid);
+				trig_mhz = stats->freq_mhz;
+			}
 			a->last_trigger_cpu = trig_cpu;
 			a->last_ipm = trig_ipm;
-			a->last_mpki_x100 = trig_mpki;
 			a->last_ipc_x1000 = trig_ipc;
 			a->last_stall_pct = trig_stall;
 			a->last_stall_valid = trig_stall_valid;
 			a->last_miss = trig_miss;
+			a->last_inst = trig_inst;
 			a->last_cpu_mhz = trig_mhz;
 			a->last_normal_freq = normal_freq;
 			a->last_perf_freq = perf_freq;
-			a->last_voted_freq = clamp(max_memfreq, mon->min_freq, mon->max_freq);
+		} else {
+			adaptive_on = false;
 		}
-		spin_unlock(&mon->adaptive.lock);
+		spin_unlock(&a->lock);
+	}
+
+	if (!adaptive_on) {
+		for_each_cpu(cpu, &mon->cpus) {
+			stats = per_cpu(sampling_stats, cpu);
+			/* these are max of any CPU (for SPM algo) */
+			max_miss = max(stats->delta.grp_ctrs[hw][MISS_IDX], max_miss);
+			max_spm_cpufreq = max(stats->freq_mhz, max_spm_cpufreq);
+			if (mon->is_compute || (stats->wb_pct[hw] >= mon->wb_pct_thres
+			    && stats->ipm[hw] <= mon->wb_filter_ipm)) {
+				if (stats->freq_mhz > max_cpufreq)
+					wb_or_compute = true;
+				set_higher_freq(&max_cpu, cpu, &max_cpufreq,
+						stats->freq_mhz);
+			} else if (stats->ipm[hw] <= mon->ipm_ceil) {
+				ipm_diff = mon->ipm_ceil - stats->ipm[hw];
+				max_cpufreq_scaled = stats->freq_mhz;
+				if (mon->spm_enable_voting && stats->freq_mhz >= SPM_CPU_FREQ_IGN)
+					max_spm = max(stats->spm[hw], max_spm);
+				if (mon->freq_scale_pct &&
+				    (stats->freq_mhz > mon->freq_scale_floor_mhz &&
+				     stats->freq_mhz < mon->freq_scale_ceil_mhz) &&
+				    (stats->fe_stall_pct >= mon->fe_stall_floor ||
+				     stats->be_stall_pct >= mon->be_stall_floor)) {
+					max_cpufreq_scaled += (stats->freq_mhz * ipm_diff *
+						mon->freq_scale_pct) / (mon->ipm_ceil * 100);
+					max_cpufreq_scaled = min(mon->freq_scale_ceil_mhz,
+								 max_cpufreq_scaled);
+				}
+				if (max_cpufreq_scaled > max_cpufreq)
+					wb_or_compute = false;
+				set_higher_freq(&max_cpu, cpu, &max_cpufreq,
+						max_cpufreq_scaled);
+			}
+		}
+
+		normal_freq = max_cpufreq ? dcvs_lookup(normal_table, max_cpufreq) : mon->min_freq;
+		max_memfreq = normal_freq;
+		if (max_cpufreq)
+			reason = wb_or_compute ? MEMLAT_VOTE_COMPUTE_WB : MEMLAT_VOTE_NORMAL_IPM;
 	}
 
 	pre_spm_freq = max_memfreq;
@@ -1782,10 +2026,15 @@ static void calculate_mon_sampling_freq(struct memlat_mon *mon)
 	max_memfreq = min(max_memfreq, mon->max_freq);
 	WRITE_ONCE(mon->last_reason, reason);
 
-	if (adaptive_on)
-		trace_memlat_adaptive_update(dev_name(mon->dev), trig_cpu,
-			cur_state, reason, trig_mhz, trig_ipm, trig_mpki,
-			trig_ipc, trig_stall, trig_miss, normal_freq, max_memfreq);
+	if (adaptive_on) {
+		WRITE_ONCE(mon->adaptive.last_voted_freq, max_memfreq);
+		if (trace_memlat_adaptive_update_enabled()) {
+			trig_mpki = memlat_calc_mpki_x100(trig_miss, trig_inst);
+			trace_memlat_adaptive_update(dev_name(mon->dev), trig_cpu,
+				cur_state, reason, trig_mhz, trig_ipm, trig_mpki,
+				trig_ipc, trig_stall, trig_miss, normal_freq, max_memfreq);
+		}
+	}
 
 	if (max_cpufreq || mon->cur_freq != mon->min_freq) {
 		stats = per_cpu(sampling_stats, max_cpu);
@@ -2706,6 +2955,10 @@ static int memlat_mon_probe(struct platform_device *pdev)
 		mutex_lock(&memlat_lock);
 		if (!memlat_data->sampling_enabled) {
 			ret = memlat_sampling_init();
+			if (ret < 0) {
+				mutex_unlock(&memlat_lock);
+				return ret;
+			}
 			memlat_data->sampling_enabled = true;
 		}
 		mutex_unlock(&memlat_lock);
@@ -2785,6 +3038,24 @@ static int memlat_mon_probe(struct platform_device *pdev)
 		kfree(perf_rows);
 		if (ret)
 			goto unlock_out;
+		mon->adaptive.cpu_states = devm_kcalloc(dev, nr_cpu_ids,
+				sizeof(*mon->adaptive.cpu_states), GFP_KERNEL);
+		if (!mon->adaptive.cpu_states) {
+			ret = -ENOMEM;
+			goto unlock_out;
+		}
+		mon->adaptive.num_cpu_states = nr_cpu_ids;
+		if (of_node_name_eq(dev->of_node, "prime")) {
+			mon->adaptive.def_enter_stall_pct = ADAPTIVE_PRIME_ENTER_STALL_PCT;
+			mon->adaptive.def_exit_stall_pct = ADAPTIVE_PRIME_EXIT_STALL_PCT;
+			mon->adaptive.def_enter_ipc_x1000 = ADAPTIVE_PRIME_ENTER_IPC_X1000;
+			mon->adaptive.def_exit_ipc_x1000 = ADAPTIVE_PRIME_EXIT_IPC_X1000;
+		} else {
+			mon->adaptive.def_enter_stall_pct = ADAPTIVE_DEF_ENTER_STALL_PCT;
+			mon->adaptive.def_exit_stall_pct = ADAPTIVE_DEF_EXIT_STALL_PCT;
+			mon->adaptive.def_enter_ipc_x1000 = ADAPTIVE_DEF_ENTER_IPC_X1000;
+			mon->adaptive.def_exit_ipc_x1000 = ADAPTIVE_DEF_EXIT_IPC_X1000;
+		}
 		spin_lock_init(&mon->adaptive.lock);
 		memlat_adaptive_reset_all_locked(&mon->adaptive);
 		mon->adaptive_supported = true;
