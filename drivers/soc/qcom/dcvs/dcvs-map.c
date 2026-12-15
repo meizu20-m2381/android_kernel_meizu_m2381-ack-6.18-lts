@@ -64,6 +64,27 @@ int dcvs_map_init(struct dcvs_map *map, struct device *dev, struct device_node *
 }
 EXPORT_SYMBOL_GPL(dcvs_map_init);
 
+int dcvs_map_init_rows(struct dcvs_map *map, struct device *dev,
+		       const struct dcvs_pair *rows, u32 nr,
+		       enum dcvs_hw_type target)
+{
+	struct dcvs_table *table;
+
+	if (!nr || nr > MAP_MAX_ROWS)
+		return -EINVAL;
+	table = devm_kzalloc(dev, struct_size(table, rows, nr + 1), GFP_KERNEL);
+	if (!table)
+		return -ENOMEM;
+	table->nr = nr;
+	memcpy(table->rows, rows, nr * sizeof(*rows));
+	map->target = target;
+	map->boot = table;
+	INIT_LIST_HEAD(&map->overrides);
+	rcu_assign_pointer(map->active, table);
+	return devm_add_action_or_reset(dev, release_map, map);
+}
+EXPORT_SYMBOL_GPL(dcvs_map_init_rows);
+
 ssize_t dcvs_map_show(struct dcvs_map *map, char *buf, bool boot)
 {
 	const struct dcvs_table *table;
@@ -179,6 +200,17 @@ ssize_t dcvs_map_store(struct dcvs_map *map, const char *buf, size_t count)
 	return ret ? ret : count;
 }
 EXPORT_SYMBOL_GPL(dcvs_map_store);
+
+int dcvs_map_reset(struct dcvs_map *map)
+{
+	int ret;
+
+	mutex_lock(&map_lock);
+	ret = replace_map(map, map->boot);
+	mutex_unlock(&map_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(dcvs_map_reset);
 
 static ssize_t reset_maps_store(struct kobject *kobj, struct kobj_attribute *attr,
 				const char *buf, size_t count)

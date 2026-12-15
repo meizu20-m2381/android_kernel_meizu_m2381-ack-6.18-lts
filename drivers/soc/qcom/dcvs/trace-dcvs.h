@@ -317,6 +317,62 @@ TRACE_EVENT(bw_hwmon_debug,
 		__entry->hyst_len)
 );
 
+TRACE_EVENT(memlat_adaptive_update,
+
+	TP_PROTO(const char *name, int cpu, unsigned int state,
+		 unsigned int reason, unsigned int cpu_mhz, unsigned int ipm,
+		 unsigned int mpki_x100, unsigned int ipc_x1000,
+		 unsigned int stall_pct, unsigned long miss,
+		 unsigned int normal_freq, unsigned int voted_freq),
+
+	TP_ARGS(name, cpu, state, reason, cpu_mhz, ipm, mpki_x100, ipc_x1000,
+		stall_pct, miss, normal_freq, voted_freq),
+
+	TP_STRUCT__entry(
+		__string(name, name)
+		__field(int, cpu)
+		__field(unsigned int, state)
+		__field(unsigned int, reason)
+		__field(unsigned int, cpu_mhz)
+		__field(unsigned int, ipm)
+		__field(unsigned int, mpki_x100)
+		__field(unsigned int, ipc_x1000)
+		__field(unsigned int, stall_pct)
+		__field(unsigned long, miss)
+		__field(unsigned int, normal_freq)
+		__field(unsigned int, voted_freq)
+	),
+
+	TP_fast_assign(
+		__assign_str(name);
+		__entry->cpu = cpu;
+		__entry->state = state;
+		__entry->reason = reason;
+		__entry->cpu_mhz = cpu_mhz;
+		__entry->ipm = ipm;
+		__entry->mpki_x100 = mpki_x100;
+		__entry->ipc_x1000 = ipc_x1000;
+		__entry->stall_pct = stall_pct;
+		__entry->miss = miss;
+		__entry->normal_freq = normal_freq;
+		__entry->voted_freq = voted_freq;
+	),
+
+	TP_printk("dev=%s cpu=%d state=%u reason=%u mhz=%u ipm=%u mpki_x100=%u ipc_x1000=%u stall=%u miss=%lu normal=%u voted=%u",
+		__get_str(name),
+		__entry->cpu,
+		__entry->state,
+		__entry->reason,
+		__entry->cpu_mhz,
+		__entry->ipm,
+		__entry->mpki_x100,
+		__entry->ipc_x1000,
+		__entry->stall_pct,
+		__entry->miss,
+		__entry->normal_freq,
+		__entry->voted_freq)
+);
+
 #endif /* _TRACE_DCVS_H */
 
 #undef TRACE_INCLUDE_PATH
