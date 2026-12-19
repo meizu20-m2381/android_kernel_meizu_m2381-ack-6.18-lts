@@ -2245,6 +2245,7 @@ EXPORT_SYMBOL_GPL(vb2_core_dqbuf);
  */
 static void __vb2_queue_cancel(struct vb2_queue *q)
 {
+	unsigned long flags;
 	unsigned int i;
 
 	/*
@@ -2295,7 +2296,9 @@ static void __vb2_queue_cancel(struct vb2_queue *q)
 	 * ...and done list; userspace will not receive any buffers it
 	 * has not already dequeued before initiating cancel.
 	 */
+	spin_lock_irqsave(&q->done_lock, flags);
 	INIT_LIST_HEAD(&q->done_list);
+	spin_unlock_irqrestore(&q->done_lock, flags);
 	atomic_set(&q->owned_by_drv_count, 0);
 	wake_up_all(&q->done_wq);
 
