@@ -839,8 +839,6 @@ static ssize_t show_scaling_cur_freq(struct cpufreq_policy *policy, char *buf)
 		? arch_freq_get_on_cpu(policy->cpu)
 		: 0;
 
-	if (freq <= 0 && cpufreq_driver->get)
-		freq = cpufreq_driver->get(policy->cpu);
 	if (freq <= 0)
 		freq = cpufreq_policy_real_freq(policy);
 
