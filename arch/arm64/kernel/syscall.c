@@ -30,12 +30,12 @@ static long do_ni_syscall(struct pt_regs *regs, int scno)
 	return sys_ni_syscall();
 }
 
-static long __invoke_syscall(struct pt_regs *regs, syscall_fn_t syscall_fn)
+static __always_inline long __invoke_syscall(struct pt_regs *regs, syscall_fn_t syscall_fn)
 {
 	return syscall_fn(regs);
 }
 
-static void invoke_syscall(struct pt_regs *regs, unsigned int scno,
+static __always_inline void invoke_syscall(struct pt_regs *regs, unsigned int scno,
 			   unsigned int sc_nr,
 			   const syscall_fn_t syscall_table[])
 {
