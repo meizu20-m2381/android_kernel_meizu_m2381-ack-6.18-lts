@@ -32,7 +32,9 @@
 #include <linux/pci.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/qcom-iommu-util.h>
 #include <linux/ratelimit.h>
+#include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/string_choices.h>
 
@@ -460,15 +462,31 @@ static irqreturn_t arm_smmu_context_fault(int irq, void *dev)
 	static DEFINE_RATELIMIT_STATE(rs, DEFAULT_RATELIMIT_INTERVAL,
 				      DEFAULT_RATELIMIT_BURST);
 	int idx = smmu_domain->cfg.cbndx;
-	int ret;
+	int flags, ret;
+	bool kgsl;
 
 	arm_smmu_read_context_fault_info(smmu, idx, &cfi);
 
 	if (!(cfi.fsr & ARM_SMMU_CB_FSR_FAULT))
 		return IRQ_NONE;
 
-	ret = report_iommu_fault(&smmu_domain->domain, NULL, cfi.iova,
-		cfi.fsynr & ARM_SMMU_CB_FSYNR0_WNR ? IOMMU_FAULT_WRITE : IOMMU_FAULT_READ);
+	flags = cfi.fsynr & ARM_SMMU_CB_FSYNR0_WNR ? IOMMU_FAULT_WRITE : IOMMU_FAULT_READ;
+	kgsl = of_device_is_compatible(smmu->dev->of_node, "qcom,qsmmu-v500") &&
+	       of_device_is_compatible(smmu->dev->of_node, "qcom,adreno-smmu");
+	if (kgsl) {
+		if (cfi.fsr & ARM_SMMU_CB_FSR_TF)
+			flags |= IOMMU_FAULT_TRANSLATION;
+		if (cfi.fsr & ARM_SMMU_CB_FSR_PF)
+			flags |= IOMMU_FAULT_PERMISSION;
+		if (cfi.fsr & ARM_SMMU_CB_FSR_EF)
+			flags |= IOMMU_FAULT_EXTERNAL;
+		if (cfi.fsr & ARM_SMMU_CB_FSR_SS)
+			flags |= IOMMU_FAULT_TRANSACTION_STALLED;
+	}
+	ret = report_iommu_fault(&smmu_domain->domain, NULL, cfi.iova, flags);
+	/* KGSL masks the IRQ and resumes the stalled transaction after recovery. */
+	if (ret == -EBUSY && (flags & IOMMU_FAULT_TRANSACTION_STALLED))
+		return IRQ_HANDLED;
 
 	if (ret == -ENOSYS && __ratelimit(&rs))
 		arm_smmu_print_context_fault_info(smmu, idx, &cfi);
@@ -686,8 +704,13 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
 	irqreturn_t (*context_fault)(int irq, void *dev);
 
 	mutex_lock(&smmu_domain->init_mutex);
-	if (smmu_domain->smmu)
+	if (smmu_domain->smmu) {
+		if (IS_ENABLED(CONFIG_ARM_SMMU_QCOM) &&
+		    of_device_is_compatible(smmu->dev->of_node, "qcom,qsmmu-v500") &&
+		    !kalama_pt_matches(smmu_domain, dev))
+			ret = -EINVAL;
 		goto out_unlock;
+	}
 
 	/*
 	 * Mapping the requested stage onto what we support is surprisingly
@@ -746,6 +769,8 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
 		oas = smmu->ipa_size;
 		if (cfg->fmt == ARM_SMMU_CTX_FMT_AARCH64) {
 			fmt = ARM_64_LPAE_S1;
+			if (of_property_read_bool(smmu->dev->of_node, "qcom,use-3-lvl-tables"))
+				ias = min(ias, 39UL);
 		} else if (cfg->fmt == ARM_SMMU_CTX_FMT_AARCH32_L) {
 			fmt = ARM_32_LPAE_S1;
 			ias = min(ias, 32UL);
@@ -947,6 +972,8 @@ static void arm_smmu_domain_free(struct iommu_domain *domain)
 	 * already been detached.
 	 */
 	arm_smmu_destroy_domain_context(smmu_domain);
+	if (IS_ENABLED(CONFIG_ARM_SMMU_QCOM))
+		kalama_pt_destroy(smmu_domain);
 	kfree(smmu_domain);
 }
 
@@ -956,7 +983,8 @@ static void arm_smmu_write_smr(struct arm_smmu_device *smmu, int idx)
 	u32 reg = FIELD_PREP(ARM_SMMU_SMR_ID, smr->id) |
 		  FIELD_PREP(ARM_SMMU_SMR_MASK, smr->mask);
 
-	if (!(smmu->features & ARM_SMMU_FEAT_EXIDS) && smr->valid)
+	if (!(smmu->features & ARM_SMMU_FEAT_EXIDS) && smr->valid &&
+	    !smmu->s2crs[idx].released)
 		reg |= ARM_SMMU_SMR_VALID;
 	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_SMR(idx), reg);
 }
@@ -975,8 +1003,10 @@ static void arm_smmu_write_s2cr(struct arm_smmu_device *smmu, int idx)
 	      FIELD_PREP(ARM_SMMU_S2CR_CBNDX, s2cr->cbndx) |
 	      FIELD_PREP(ARM_SMMU_S2CR_PRIVCFG, s2cr->privcfg);
 
+	if (s2cr->firmware_handoff)
+		reg = s2cr->firmware_s2cr & ~ARM_SMMU_S2CR_EXIDVALID;
 	if (smmu->features & ARM_SMMU_FEAT_EXIDS && smmu->smrs &&
-	    smmu->smrs[idx].valid)
+	    smmu->smrs[idx].valid && !s2cr->released)
 		reg |= ARM_SMMU_S2CR_EXIDVALID;
 	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_S2CR(idx), reg);
 }
@@ -1075,6 +1105,11 @@ static bool arm_smmu_free_sme(struct arm_smmu_device *smmu, int idx)
 	if (--smmu->s2crs[idx].count)
 		return false;
 
+	if (smmu->s2crs[idx].firmware_handoff) {
+		smmu->s2crs[idx].group = NULL;
+		smmu->s2crs[idx].released = false;
+		return true;
+	}
 	smmu->s2crs[idx] = s2cr_init_val;
 	if (smmu->smrs)
 		smmu->smrs[idx].valid = false;
@@ -1106,7 +1141,7 @@ static int arm_smmu_master_alloc_smes(struct device *dev)
 			goto out_err;
 
 		idx = ret;
-		if (smrs && smmu->s2crs[idx].count == 0) {
+		if (smrs && !smrs[idx].valid) {
 			smrs[idx].id = sid;
 			smrs[idx].mask = mask;
 			smrs[idx].valid = true;
@@ -1154,8 +1189,13 @@ static void arm_smmu_master_install_s2crs(struct arm_smmu_master_cfg *cfg,
 	struct arm_smmu_s2cr *s2cr = smmu->s2crs;
 	int i, idx;
 
+	mutex_lock(&smmu->stream_map_mutex);
 	for_each_cfg_sme(cfg, fwspec, i, idx) {
-		if (type == s2cr[idx].type && cbndx == s2cr[idx].cbndx)
+		bool drop_handoff = s2cr[idx].firmware_handoff && type != S2CR_TYPE_TRANS;
+
+		if (drop_handoff)
+			s2cr[idx].firmware_handoff = false;
+		if (!drop_handoff && type == s2cr[idx].type && cbndx == s2cr[idx].cbndx)
 			continue;
 
 		s2cr[idx].type = type;
@@ -1163,6 +1203,7 @@ static void arm_smmu_master_install_s2crs(struct arm_smmu_master_cfg *cfg,
 		s2cr[idx].cbndx = cbndx;
 		arm_smmu_write_s2cr(smmu, idx);
 	}
+	mutex_unlock(&smmu->stream_map_mutex);
 }
 
 static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev)
@@ -1211,6 +1252,140 @@ rpm_put:
 	arm_smmu_rpm_put(smmu);
 	return ret;
 }
+
+/* A released stream must stay reserved in the software allocator while the
+ * hypervisor owns the corresponding device. Only its hardware match is removed.
+ */
+int qcom_iommu_sid_switch(struct device *dev, enum sid_switch_direction dir)
+{
+	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+	struct arm_smmu_device *smmu;
+	struct iommu_group *group;
+	int i, ret;
+
+	if (dir != SID_ACQUIRE && dir != SID_RELEASE)
+		return -EINVAL;
+	if (!domain || domain->ops != arm_smmu_ops.default_domain_ops)
+		return -ENODEV;
+	smmu = to_smmu_domain(domain)->smmu;
+	if (!smmu || !of_device_is_compatible(smmu->dev->of_node, "qcom,qsmmu-v500") ||
+	    !smmu->smrs || !disable_bypass)
+		return -EOPNOTSUPP;
+	group = iommu_group_get(dev);
+	if (!group)
+		return -ENODEV;
+	ret = arm_smmu_rpm_get(smmu);
+	if (ret >= 0) {
+		ret = -ENOENT;
+		mutex_lock(&smmu->stream_map_mutex);
+		for (i = 0; i < smmu->num_mapping_groups; i++) {
+			if (smmu->s2crs[i].group != group)
+				continue;
+			smmu->s2crs[i].released = dir == SID_RELEASE;
+			arm_smmu_write_sme(smmu, i);
+			ret = 0;
+		}
+		wmb();
+		mutex_unlock(&smmu->stream_map_mutex);
+		arm_smmu_rpm_put(smmu);
+	}
+	iommu_group_put(group);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_iommu_sid_switch);
+
+static struct arm_smmu_domain *kalama_gpu_domain(struct iommu_domain *domain)
+{
+	struct arm_smmu_domain *d;
+
+	if (!domain || domain->ops != arm_smmu_ops.default_domain_ops)
+		return NULL;
+	d = to_smmu_domain(domain);
+	if (!d->smmu || d->stage != ARM_SMMU_DOMAIN_S1 ||
+	    !of_device_is_compatible(d->smmu->dev->of_node, "qcom,adreno-smmu"))
+		return NULL;
+	return d;
+}
+
+/* Camera fault callbacks read the syndrome before the threaded IRQ clears FSR. */
+int qcom_iommu_get_fault_ids(struct iommu_domain *domain, struct qcom_iommu_fault_ids *ids)
+{
+	struct arm_smmu_domain *d;
+	struct arm_smmu_device *smmu;
+	u32 syndrome;
+	int ret;
+
+	if (!domain || !ids || domain->ops != arm_smmu_ops.default_domain_ops)
+		return -EINVAL;
+	d = to_smmu_domain(domain);
+	smmu = d->smmu;
+	if (!smmu || !of_device_is_compatible(smmu->dev->of_node, "qcom,qsmmu-v500"))
+		return -EOPNOTSUPP;
+	ret = arm_smmu_rpm_get(smmu);
+	if (ret < 0)
+		return ret;
+	if (!(arm_smmu_cb_read(smmu, d->cfg.cbndx, ARM_SMMU_CB_FSR) & ARM_SMMU_CB_FSR_FAULT)) {
+		ret = -ENODATA;
+	} else {
+		syndrome = arm_smmu_cb_read(smmu, d->cfg.cbndx, ARM_SMMU_CB_FSYNR1);
+		ids->bid = FIELD_GET(GENMASK(15, 13), syndrome);
+		ids->pid = FIELD_GET(GENMASK(12, 8), syndrome);
+		ids->mid = FIELD_GET(GENMASK(7, 0), syndrome);
+		ret = 0;
+	}
+	arm_smmu_rpm_put(smmu);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_iommu_get_fault_ids);
+
+int qcom_iommu_get_context_bank_nr(struct iommu_domain *domain)
+{
+	struct arm_smmu_domain *d = kalama_gpu_domain(domain);
+
+	return d ? d->cfg.cbndx : -EINVAL;
+}
+EXPORT_SYMBOL_GPL(qcom_iommu_get_context_bank_nr);
+
+int qcom_iommu_get_asid_nr(struct iommu_domain *domain)
+{
+	struct arm_smmu_domain *d = kalama_gpu_domain(domain);
+
+	return d ? d->cfg.asid : -EINVAL;
+}
+EXPORT_SYMBOL_GPL(qcom_iommu_get_asid_nr);
+
+int qcom_iommu_enable_s1_translation(struct iommu_domain *domain)
+{
+	struct arm_smmu_domain *d;
+	struct arm_smmu_device *smmu;
+	int i, ret;
+
+	if (!domain || domain->ops != arm_smmu_ops.default_domain_ops)
+		return -EINVAL;
+	d = to_smmu_domain(domain);
+	smmu = d->smmu;
+	if (!smmu || d->stage != ARM_SMMU_DOMAIN_S1 ||
+	    !of_device_is_compatible(smmu->dev->of_node, "qcom,qsmmu-v500"))
+		return -EOPNOTSUPP;
+	ret = arm_smmu_rpm_get(smmu);
+	if (ret < 0)
+		return ret;
+	mutex_lock(&smmu->stream_map_mutex);
+	for (i = 0; i < smmu->num_mapping_groups; i++) {
+		struct arm_smmu_s2cr *s2cr = &smmu->s2crs[i];
+
+		if (s2cr->firmware_handoff && s2cr->group &&
+		    s2cr->type == S2CR_TYPE_TRANS && s2cr->cbndx == d->cfg.cbndx) {
+			s2cr->firmware_handoff = false;
+			arm_smmu_write_sme(smmu, i);
+		}
+	}
+	wmb();
+	mutex_unlock(&smmu->stream_map_mutex);
+	arm_smmu_rpm_put(smmu);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_iommu_enable_s1_translation);
 
 static int arm_smmu_attach_dev_type(struct device *dev,
 				    enum arm_smmu_s2cr_type type)
@@ -1673,6 +1848,8 @@ static void arm_smmu_device_reset(struct arm_smmu_device *smmu)
 
 	/* Make sure all context banks are disabled and clear CB_FSR  */
 	for (i = 0; i < smmu->num_context_banks; ++i) {
+		if (smmu->cbs[i].firmware_owned)
+			continue;
 		arm_smmu_write_context_bank(smmu, i);
 		arm_smmu_cb_write(smmu, i, ARM_SMMU_CB_FSR, ARM_SMMU_CB_FSR_FAULT);
 	}
@@ -1957,6 +2134,9 @@ static const struct of_device_id arm_smmu_of_match[] = {
 	{ .compatible = "arm,mmu-400", .data = &smmu_generic_v1 },
 	{ .compatible = "arm,mmu-401", .data = &arm_mmu401 },
 	{ .compatible = "arm,mmu-500", .data = &arm_mmu500 },
+#if IS_ENABLED(CONFIG_ARM_SMMU_QCOM)
+	{ .compatible = "qcom,qsmmu-v500", .data = &arm_mmu500 },
+#endif
 	{ .compatible = "cavium,smmu-v2", .data = &cavium_smmuv2 },
 	{ .compatible = "nvidia,smmu-500", .data = &arm_mmu500 },
 	{ .compatible = "qcom,smmu-v2", .data = &qcom_smmuv2 },
@@ -2115,6 +2295,38 @@ static void arm_smmu_rmr_install_bypass_smr(struct arm_smmu_device *smmu)
 	iort_put_rmr_sids(dev_fwnode(smmu->dev), &rmr_list);
 }
 
+static int arm_smmu_get_supplies(struct arm_smmu_device *smmu)
+{
+	struct device *dev = smmu->dev;
+	int count, i, ret;
+
+	if (!of_device_is_compatible(dev->of_node, "qcom,qsmmu-v500") ||
+	    !of_property_present(dev->of_node, "qcom,regulator-names"))
+		return 0;
+	count = of_property_count_strings(dev->of_node, "qcom,regulator-names");
+	if (count <= 0)
+		return -EINVAL;
+	smmu->supplies = devm_kcalloc(dev, count, sizeof(*smmu->supplies), GFP_KERNEL);
+	if (!smmu->supplies)
+		return -ENOMEM;
+	for (i = 0; i < count; i++) {
+		ret = of_property_read_string_index(dev->of_node, "qcom,regulator-names", i,
+						    &smmu->supplies[i].supply);
+		if (ret)
+			return ret;
+	}
+	smmu->num_supplies = count;
+	return devm_regulator_bulk_get(dev, count, smmu->supplies);
+}
+
+static void arm_smmu_probe_power_off(void *data)
+{
+	struct arm_smmu_device *smmu = data;
+
+	clk_bulk_disable_unprepare(smmu->num_clks, smmu->clks);
+	regulator_bulk_disable(smmu->num_supplies, smmu->supplies);
+}
+
 static int arm_smmu_device_probe(struct platform_device *pdev)
 {
 	struct resource *res;
@@ -2182,7 +2394,18 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 	}
 	smmu->num_clks = err;
 
+	err = arm_smmu_get_supplies(smmu);
+	if (err)
+		return dev_err_probe(dev, err, "failed to get SMMU supplies\n");
+	err = regulator_bulk_enable(smmu->num_supplies, smmu->supplies);
+	if (err)
+		return err;
 	err = clk_bulk_prepare_enable(smmu->num_clks, smmu->clks);
+	if (err) {
+		regulator_bulk_disable(smmu->num_supplies, smmu->supplies);
+		return err;
+	}
+	err = devm_add_action_or_reset(dev, arm_smmu_probe_power_off, smmu);
 	if (err)
 		return err;
 
@@ -2224,7 +2447,8 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, smmu);
 
 	/* Check for RMRs and install bypass SMRs if any */
-	arm_smmu_rmr_install_bypass_smr(smmu);
+	if (!of_device_is_compatible(dev->of_node, "qcom,qsmmu-v500"))
+		arm_smmu_rmr_install_bypass_smr(smmu);
 
 	arm_smmu_device_reset(smmu);
 	arm_smmu_test_smr_masks(smmu);
@@ -2247,7 +2471,8 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 	 * can serve as an ideal proxy for that decision. So, conditionally
 	 * enable pm_runtime.
 	 */
-	if (dev->pm_domain) {
+	devm_remove_action(dev, arm_smmu_probe_power_off, smmu);
+	if (dev->pm_domain || smmu->num_supplies) {
 		pm_runtime_set_active(dev);
 		pm_runtime_enable(dev);
 		arm_smmu_rpm_use_autosuspend(smmu);
@@ -2270,8 +2495,10 @@ static void arm_smmu_device_shutdown(struct platform_device *pdev)
 
 	if (pm_runtime_enabled(smmu->dev))
 		pm_runtime_force_suspend(smmu->dev);
-	else
+	else {
 		clk_bulk_disable(smmu->num_clks, smmu->clks);
+		regulator_bulk_disable(smmu->num_supplies, smmu->supplies);
+	}
 
 	clk_bulk_unprepare(smmu->num_clks, smmu->clks);
 }
@@ -2291,9 +2518,14 @@ static int __maybe_unused arm_smmu_runtime_resume(struct device *dev)
 	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
 	int ret;
 
-	ret = clk_bulk_enable(smmu->num_clks, smmu->clks);
+	ret = regulator_bulk_enable(smmu->num_supplies, smmu->supplies);
 	if (ret)
 		return ret;
+	ret = clk_bulk_enable(smmu->num_clks, smmu->clks);
+	if (ret) {
+		regulator_bulk_disable(smmu->num_supplies, smmu->supplies);
+		return ret;
+	}
 
 	arm_smmu_device_reset(smmu);
 
@@ -2304,9 +2536,13 @@ static int __maybe_unused arm_smmu_runtime_suspend(struct device *dev)
 {
 	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
 
-	clk_bulk_disable(smmu->num_clks, smmu->clks);
+	int ret;
 
-	return 0;
+	clk_bulk_disable(smmu->num_clks, smmu->clks);
+	ret = regulator_bulk_disable(smmu->num_supplies, smmu->supplies);
+	if (ret && clk_bulk_enable(smmu->num_clks, smmu->clks))
+		dev_err(dev, "failed to restore clocks after suspend error\n");
+	return ret;
 }
 
 static int __maybe_unused arm_smmu_pm_resume(struct device *dev)

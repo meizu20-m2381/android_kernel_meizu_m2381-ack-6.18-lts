@@ -39,6 +39,7 @@
 #define ARM_SMMU_sCR0_CLIENTPD		BIT(0)
 
 /* Auxiliary Configuration register */
+#define ARM_MMU500_ACR_CACHE_LOCK	BIT(26)
 #define ARM_SMMU_GR0_sACR		0x10
 
 /* Identification registers */
@@ -272,6 +273,9 @@ enum arm_smmu_implementation {
 };
 
 struct arm_smmu_s2cr {
+	bool released;
+	bool firmware_handoff;
+	u32 firmware_s2cr;
 	struct iommu_group		*group;
 	int				count;
 	enum arm_smmu_s2cr_type		type;
@@ -333,6 +337,8 @@ struct arm_smmu_device {
 
 	int				num_context_irqs;
 	int				num_clks;
+	int				num_supplies;
+	struct regulator_bulk_data	*supplies;
 	unsigned int			*irqs;
 	struct clk_bulk_data		*clks;
 
@@ -363,6 +369,7 @@ struct arm_smmu_cfg {
 #define ARM_SMMU_INVALID_IRPTNDX	0xff
 
 struct arm_smmu_cb {
+	bool firmware_owned;
 	u64				ttbr[2];
 	u32				tcr[2];
 	u32				mair[2];
@@ -376,6 +383,7 @@ enum arm_smmu_domain_stage {
 };
 
 struct arm_smmu_domain {
+	struct kalama_pt_pool *secure_pt;
 	struct arm_smmu_device		*smmu;
 	struct io_pgtable_ops		*pgtbl_ops;
 	unsigned long			pgtbl_quirks;
@@ -386,6 +394,10 @@ struct arm_smmu_domain {
 	spinlock_t			cb_lock; /* Serialises ATS1* ops and TLB syncs */
 	struct iommu_domain		domain;
 };
+
+int kalama_pt_init(struct arm_smmu_domain *d, struct device *dev, struct io_pgtable_cfg *cfg);
+bool kalama_pt_matches(struct arm_smmu_domain *d, struct device *dev);
+void kalama_pt_destroy(struct arm_smmu_domain *d);
 
 struct arm_smmu_master_cfg {
 	struct arm_smmu_device		*smmu;

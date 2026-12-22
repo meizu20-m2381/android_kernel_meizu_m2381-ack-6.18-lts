@@ -7,8 +7,8 @@
 menu "Qualcomm firmware drivers"
 
 config QCOM_SCM
+	tristate "Qualcomm SCM driver"
 	select QCOM_TZMEM
-	tristate
 
 config QCOM_TZMEM
 	tristate

@@ -39,7 +39,7 @@ static const struct of_device_id qcom_smmu_actlr_client_of_match[] = {
 			.data = (const void *) (PREFETCH_DEEP | CPRE | CMTLB) },
 	{ .compatible = "qcom,adreno-smmu",
 			.data = (const void *) (PREFETCH_DEEP | CPRE | CMTLB) },
-	{ .compatible = "qcom,fastrpc-compute-cb",
+	{ .compatible = "qcom,fastrpc",
 			.data = (const void *) (PREFETCH_DEEP | CPRE | CMTLB) },
 	{ .compatible = "qcom,sc7280-mdss",
 			.data = (const void *) (PREFETCH_SHALLOW | CPRE | CMTLB) },
@@ -231,7 +231,6 @@ static int qcom_adreno_smmu_set_ttbr0_cfg(const void *cookie,
 	struct io_pgtable *pgtable = io_pgtable_ops_to_pgtable(smmu_domain->pgtbl_ops);
 	struct arm_smmu_cfg *cfg = &smmu_domain->cfg;
 	struct arm_smmu_cb *cb = &smmu_domain->smmu->cbs[cfg->cbndx];
-	int ret;
 
 	/* The domain must have split pagetables already enabled */
 	if (cb->tcr[0] & ARM_SMMU_TCR_EPD1)
@@ -261,15 +260,7 @@ static int qcom_adreno_smmu_set_ttbr0_cfg(const void *cookie,
 		cb->ttbr[0] |= FIELD_PREP(ARM_SMMU_TTBRn_ASID, cb->cfg->asid);
 	}
 
-	ret = pm_runtime_resume_and_get(smmu_domain->smmu->dev);
-	if (ret < 0) {
-		dev_err(smmu_domain->smmu->dev, "failed to get runtime PM: %d\n", ret);
-		return -ENODEV;
-	}
-
 	arm_smmu_write_context_bank(smmu_domain->smmu, cb->cfg->cbndx);
-
-	pm_runtime_put_autosuspend(smmu_domain->smmu->dev);
 
 	return 0;
 }
@@ -336,8 +327,10 @@ static int qcom_adreno_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 	if (client_match)
 		qcom_smmu_set_actlr_dev(dev, smmu, cbndx, client_match);
 
-	/* Only enable split pagetables for the GPU device (SID 0) */
-	if (!qcom_adreno_smmu_is_gpu_device(dev))
+	/* KGSL also exposes LPAC through a dedicated single-stream device. */
+	if (!qcom_adreno_smmu_is_gpu_device(dev) &&
+	    !(of_device_is_compatible(np, "qcom,qsmmu-v500") &&
+	      of_device_is_compatible(dev->of_node, "qcom,smmu-kgsl-cb") && cbndx == 1))
 		return 0;
 
 	/*
@@ -394,7 +387,6 @@ static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
 	{ .compatible = "qcom,sm6375-mdss" },
 	{ .compatible = "qcom,sm8150-mdss" },
 	{ .compatible = "qcom,sm8250-mdss" },
-	{ .compatible = "qcom,sm8450-mdss" },
 	{ .compatible = "qcom,x1e80100-mdss" },
 	{ }
 };
@@ -577,6 +569,175 @@ static int qcom_sdm845_smmu500_reset(struct arm_smmu_device *smmu)
 	return ret;
 }
 
+/* Preserve translations handed over by ABL while the display is scanning
+ * out. Linux installs its own context and redirects the matching stream when
+ * the client attaches. An active firmware bank must not be reset or reused.
+ */
+static int kalama_smmu_cfg_probe(struct arm_smmu_device *smmu)
+{
+	struct device_node *np = smmu->dev->of_node;
+	int count, i, j;
+	u32 id, mask;
+
+	if (!of_property_present(np, "qcom,handoff-smrs"))
+		return 0;
+	count = of_property_count_u32_elems(np, "qcom,handoff-smrs");
+	if (count <= 0 || count % 2 || !smmu->smrs)
+		return -EINVAL;
+	for (i = 0; i < count; i += 2) {
+		of_property_read_u32_index(np, "qcom,handoff-smrs", i, &id);
+		of_property_read_u32_index(np, "qcom,handoff-smrs", i + 1, &mask);
+		if (id > U16_MAX || mask > U16_MAX)
+			return -EINVAL;
+		for (j = 0; j < smmu->num_mapping_groups; j++) {
+			u32 smr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_SMR(j));
+			u32 s2cr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(j));
+			struct arm_smmu_smr entry = {};
+			u32 bank;
+
+			if (smmu->features & ARM_SMMU_FEAT_EXIDS) {
+				if (!(s2cr & ARM_SMMU_S2CR_EXIDVALID))
+					continue;
+			} else {
+				if (!(smr & ARM_SMMU_SMR_VALID))
+					continue;
+				smr &= ~ARM_SMMU_SMR_VALID;
+			}
+			entry.id = FIELD_GET(ARM_SMMU_SMR_ID, smr);
+			entry.mask = FIELD_GET(ARM_SMMU_SMR_MASK, smr);
+			entry.valid = true;
+			if ((mask & ~entry.mask) || ((id ^ entry.id) & ~entry.mask))
+				continue;
+
+			bank = FIELD_GET(ARM_SMMU_S2CR_CBNDX, s2cr);
+			if (FIELD_GET(ARM_SMMU_S2CR_TYPE, s2cr) == S2CR_TYPE_TRANS) {
+				if (bank >= smmu->num_context_banks)
+					return -EINVAL;
+				smmu->cbs[bank].firmware_owned = true;
+				set_bit(bank, smmu->context_map);
+			}
+			smmu->smrs[j] = entry;
+			smmu->s2crs[j].firmware_handoff = true;
+			smmu->s2crs[j].firmware_s2cr = s2cr;
+			smmu->s2crs[j].type = FIELD_GET(ARM_SMMU_S2CR_TYPE, s2cr);
+			smmu->s2crs[j].privcfg = FIELD_GET(ARM_SMMU_S2CR_PRIVCFG, s2cr);
+			smmu->s2crs[j].cbndx = bank;
+			break;
+		}
+	}
+	return 0;
+}
+
+static int kalama_smmu_init_context(struct arm_smmu_domain *domain,
+				    struct io_pgtable_cfg *cfg, struct device *dev)
+{
+	struct iommu_fwspec *fw = dev_iommu_fwspec_get(dev);
+	struct device_node *np = domain->smmu->dev->of_node;
+	const __be32 *p;
+	u32 value = 0;
+	bool found = false;
+	int i, j, bytes, ret;
+
+	ret = kalama_pt_init(domain, dev, cfg);
+	if (ret)
+		return ret;
+	domain->cfg.flush_walk_prefer_tlbiasid = true;
+	p = of_get_property(np, "qcom,actlr", &bytes);
+	if (!p)
+		return 0;
+	if (bytes <= 0 || bytes % (3 * sizeof(*p)))
+		return -EINVAL;
+	for (i = 0; i < bytes / sizeof(*p); i += 3) {
+		u32 id = be32_to_cpu(p[i]);
+		u32 mask = be32_to_cpu(p[i + 1]);
+		u32 actlr = be32_to_cpu(p[i + 2]);
+
+		if (id > U16_MAX || mask > U16_MAX)
+			return -EINVAL;
+		for (j = 0; j < fw->num_ids; j++) {
+			u32 sid = FIELD_GET(ARM_SMMU_SMR_ID, fw->ids[j]);
+			u32 smask = FIELD_GET(ARM_SMMU_SMR_MASK, fw->ids[j]);
+
+			if ((smask & ~mask) || ((id ^ sid) & ~mask))
+				continue;
+			if (found && value != actlr)
+				return dev_err_probe(dev, -EINVAL, "conflicting SMMU ACTLR values\n");
+			found = true;
+			value = actlr;
+		}
+	}
+	if (found)
+		arm_smmu_cb_write(domain->smmu, domain->cfg.cbndx, ARM_SMMU_CB_ACTLR, value);
+	return 0;
+}
+
+/* CP hardware switches TTBR0 in CB0 (graphics) and CB1 (LPAC). Default
+ * DMA domains, GMU and protected commands must use other context banks.
+ */
+static int kalama_adreno_alloc_cb(struct arm_smmu_domain *domain,
+				 struct arm_smmu_device *smmu, struct device *dev, int start)
+{
+	struct iommu_fwspec *fw = dev_iommu_fwspec_get(dev);
+	u32 sid;
+
+	if (domain->domain.type == IOMMU_DOMAIN_UNMANAGED &&
+	    of_device_is_compatible(dev->of_node, "qcom,smmu-kgsl-cb") &&
+	    fw->num_ids == 1 && !FIELD_GET(ARM_SMMU_SMR_MASK, fw->ids[0])) {
+		sid = FIELD_GET(ARM_SMMU_SMR_ID, fw->ids[0]);
+		if (sid < 2) {
+			if (sid < start || sid >= smmu->num_context_banks)
+				return -EINVAL;
+			return __arm_smmu_alloc_bitmap(smmu->context_map, sid, sid + 1);
+		}
+	}
+
+	return __arm_smmu_alloc_bitmap(smmu->context_map, max(start, 2),
+				       smmu->num_context_banks);
+}
+
+static int kalama_adreno_init_context(struct arm_smmu_domain *domain,
+				      struct io_pgtable_cfg *cfg, struct device *dev)
+{
+	int ret = kalama_smmu_init_context(domain, cfg, dev);
+
+	if (ret || domain->cfg.cbndx >= 2)
+		return ret;
+	if (!dev_get_drvdata(dev))
+		return -EINVAL;
+	return qcom_adreno_smmu_init_context(domain, cfg, dev);
+}
+
+static int kalama_smmu_reset(struct arm_smmu_device *smmu)
+{
+	u32 acr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_sACR);
+
+	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_sACR, acr & ~ARM_MMU500_ACR_CACHE_LOCK);
+	return 0;
+}
+
+static const struct arm_smmu_impl kalama_smmu_impl = {
+	.init_context = kalama_smmu_init_context,
+	.cfg_probe = kalama_smmu_cfg_probe,
+	.reset = kalama_smmu_reset,
+};
+
+static void kalama_adreno_write_sctlr(struct arm_smmu_device *smmu, int idx, u32 reg)
+{
+	if (idx < 2)
+		qcom_adreno_smmu_write_sctlr(smmu, idx, reg);
+	else
+		arm_smmu_cb_write(smmu, idx, ARM_SMMU_CB_SCTLR, reg);
+}
+
+static const struct arm_smmu_impl kalama_adreno_impl = {
+	.init_context = kalama_adreno_init_context,
+	.alloc_context_bank = kalama_adreno_alloc_cb,
+	.cfg_probe = kalama_smmu_cfg_probe,
+	.reset = kalama_smmu_reset,
+	.write_sctlr = kalama_adreno_write_sctlr,
+	.context_fault_needs_threaded_irq = true,
+};
+
 static const struct arm_smmu_impl qcom_smmu_v2_impl = {
 	.init_context = qcom_smmu_init_context,
 	.cfg_probe = qcom_smmu_cfg_probe,
@@ -709,7 +870,13 @@ static const struct qcom_smmu_match_data qcom_smmu_500_impl0_data = {
  * Do not add any more qcom,SOC-smmu-500 entries to this list, unless they need
  * special handling and can not be covered by the qcom,smmu-500 entry.
  */
+static const struct qcom_smmu_match_data kalama_v500_data = {
+	.impl = &kalama_smmu_impl,
+	.adreno_impl = &kalama_adreno_impl,
+};
+
 static const struct of_device_id __maybe_unused qcom_smmu_impl_of_match[] = {
+	{ .compatible = "qcom,qsmmu-v500", .data = &kalama_v500_data },
 	{ .compatible = "qcom,msm8996-smmu-v2", .data = &msm8996_smmu_data },
 	{ .compatible = "qcom,msm8998-smmu-v2", .data = &qcom_smmu_v2_data },
 	{ .compatible = "qcom,qcm2290-smmu-500", .data = &qcom_smmu_500_impl0_data },

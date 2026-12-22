@@ -30,17 +30,10 @@
 #include <linux/sizes.h>
 #include <linux/types.h>
 
-#include <dt-bindings/interrupt-controller/arm-gic.h>
-
 #include "qcom_scm.h"
 #include "qcom_tzmem.h"
 
 static u32 download_mode;
-
-#define GIC_SPI_BASE        32
-#define GIC_MAX_SPI       1019  // SPIs in GICv3 spec range from 32..1019
-#define GIC_ESPI_BASE     4096
-#define GIC_MAX_ESPI      5119 // ESPIs in GICv3 spec range from 4096..5119
 
 struct qcom_scm {
 	struct device *dev;
@@ -48,7 +41,7 @@ struct qcom_scm {
 	struct clk *iface_clk;
 	struct clk *bus_clk;
 	struct icc_path *path;
-	struct completion *waitq_comps;
+	struct completion waitq_comp;
 	struct reset_controller_dev reset;
 
 	/* control access to the interconnect path */
@@ -58,7 +51,6 @@ struct qcom_scm {
 	u64 dload_mode_addr;
 
 	struct qcom_tzmem_pool *mempool;
-	unsigned int wq_cnt;
 };
 
 struct qcom_scm_current_perm_info {
@@ -137,8 +129,6 @@ static const u8 qcom_scm_cpu_warm_bits[QCOM_SCM_BOOT_MAX_CPUS] = {
 #define QCOM_DLOAD_FULLDUMP	1
 #define QCOM_DLOAD_MINIDUMP	2
 #define QCOM_DLOAD_BOTHDUMP	3
-
-#define QCOM_SCM_DEFAULT_WAITQ_COUNT 1
 
 static const char * const qcom_scm_convention_names[] = {
 	[SMC_CONVENTION_UNKNOWN] = "unknown",
@@ -477,6 +467,21 @@ void qcom_scm_cpu_power_down(u32 flags)
 }
 EXPORT_SYMBOL_GPL(qcom_scm_cpu_power_down);
 
+/* Authorize deactivation of the secure watchdog before stopping its VM peer. */
+int qcom_scm_sec_wdog_deactivate(void)
+{
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_BOOT,
+		.cmd = QCOM_SCM_BOOT_SEC_WDOG_DIS,
+		.owner = ARM_SMCCC_OWNER_SIP,
+		.arginfo = QCOM_SCM_ARGS(1),
+		.args[0] = 1,
+	};
+
+	return qcom_scm_call(__scm->dev, &desc, NULL);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_sec_wdog_deactivate);
+
 int qcom_scm_set_remote_state(u32 state, u32 id)
 {
 	struct qcom_scm_desc desc = {
@@ -569,44 +574,10 @@ static void qcom_scm_set_download_mode(u32 dload_mode)
 }
 
 /**
- * devm_qcom_scm_pas_context_alloc() - Allocate peripheral authentication service
- *				       context for a given peripheral
- *
- * PAS context is device-resource managed, so the caller does not need
- * to worry about freeing the context memory.
- *
- * @dev:	  PAS firmware device
- * @pas_id:	  peripheral authentication service id
- * @mem_phys:	  Subsystem reserve memory start address
- * @mem_size:	  Subsystem reserve memory size
- *
- * Returns: The new PAS context, or ERR_PTR() on failure.
- */
-struct qcom_scm_pas_context *devm_qcom_scm_pas_context_alloc(struct device *dev,
-							     u32 pas_id,
-							     phys_addr_t mem_phys,
-							     size_t mem_size)
-{
-	struct qcom_scm_pas_context *ctx;
-
-	ctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);
-	if (!ctx)
-		return ERR_PTR(-ENOMEM);
-
-	ctx->dev = dev;
-	ctx->pas_id = pas_id;
-	ctx->mem_phys = mem_phys;
-	ctx->mem_size = mem_size;
-
-	return ctx;
-}
-EXPORT_SYMBOL_GPL(devm_qcom_scm_pas_context_alloc);
-
-/**
  * qcom_scm_pas_init_image() - Initialize peripheral authentication service
  *			       state machine for a given peripheral, using the
  *			       metadata
- * @pas_id:	peripheral authentication service id
+ * @peripheral: peripheral id
  * @metadata:	pointer to memory containing ELF header, program header table
  *		and optional blob of data used for authenticating the metadata
  *		and the rest of the firmware
@@ -619,7 +590,7 @@ EXPORT_SYMBOL_GPL(devm_qcom_scm_pas_context_alloc);
  * track the metadata allocation, this needs to be released by invoking
  * qcom_scm_pas_metadata_release() by the caller.
  */
-int qcom_scm_pas_init_image(u32 pas_id, const void *metadata, size_t size,
+int qcom_scm_pas_init_image(u32 peripheral, const void *metadata, size_t size,
 			    struct qcom_scm_pas_metadata *ctx)
 {
 	dma_addr_t mdata_phys;
@@ -629,7 +600,7 @@ int qcom_scm_pas_init_image(u32 pas_id, const void *metadata, size_t size,
 		.svc = QCOM_SCM_SVC_PIL,
 		.cmd = QCOM_SCM_PIL_PAS_INIT_IMAGE,
 		.arginfo = QCOM_SCM_ARGS(2, QCOM_SCM_VAL, QCOM_SCM_RW),
-		.args[0] = pas_id,
+		.args[0] = peripheral,
 		.owner = ARM_SMCCC_OWNER_SIP,
 	};
 	struct qcom_scm_res res;
@@ -702,20 +673,20 @@ EXPORT_SYMBOL_GPL(qcom_scm_pas_metadata_release);
 /**
  * qcom_scm_pas_mem_setup() - Prepare the memory related to a given peripheral
  *			      for firmware loading
- * @pas_id:	peripheral authentication service id
+ * @peripheral:	peripheral id
  * @addr:	start address of memory area to prepare
  * @size:	size of the memory area to prepare
  *
  * Returns 0 on success.
  */
-int qcom_scm_pas_mem_setup(u32 pas_id, phys_addr_t addr, phys_addr_t size)
+int qcom_scm_pas_mem_setup(u32 peripheral, phys_addr_t addr, phys_addr_t size)
 {
 	int ret;
 	struct qcom_scm_desc desc = {
 		.svc = QCOM_SCM_SVC_PIL,
 		.cmd = QCOM_SCM_PIL_PAS_MEM_SETUP,
 		.arginfo = QCOM_SCM_ARGS(3),
-		.args[0] = pas_id,
+		.args[0] = peripheral,
 		.args[1] = addr,
 		.args[2] = size,
 		.owner = ARM_SMCCC_OWNER_SIP,
@@ -740,21 +711,52 @@ disable_clk:
 }
 EXPORT_SYMBOL_GPL(qcom_scm_pas_mem_setup);
 
+/* PIL protects the legacy ADSP heap until the DSP returns a release key. */
+int qcom_scm_adsp_heap_protect(phys_addr_t addr, size_t size, const u8 *release_key)
+{
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_PIL,
+		.cmd = release_key ? QCOM_SCM_PIL_CLEAR_PROTECT_MEM : QCOM_SCM_PIL_PROTECT_MEM,
+		.arginfo = release_key ? QCOM_SCM_ARGS(4) : QCOM_SCM_ARGS(3),
+		.args = { 1, addr, size, release_key ? *release_key : 0 },
+		.owner = ARM_SMCCC_OWNER_SIP,
+	};
+	struct qcom_scm_res res;
+	int ret;
+
+	if (!qcom_scm_is_available())
+		return -EPROBE_DEFER;
+
+	ret = qcom_scm_clk_enable();
+	if (ret)
+		return ret;
+	ret = qcom_scm_bw_enable();
+	if (!ret) {
+		ret = qcom_scm_call(__scm->dev, &desc, &res);
+		if (!ret)
+			ret = res.result[0];
+		qcom_scm_bw_disable();
+	}
+	qcom_scm_clk_disable();
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_adsp_heap_protect);
+
 /**
  * qcom_scm_pas_auth_and_reset() - Authenticate the given peripheral firmware
  *				   and reset the remote processor
- * @pas_id:	peripheral authentication service id
+ * @peripheral:	peripheral id
  *
  * Return 0 on success.
  */
-int qcom_scm_pas_auth_and_reset(u32 pas_id)
+int qcom_scm_pas_auth_and_reset(u32 peripheral)
 {
 	int ret;
 	struct qcom_scm_desc desc = {
 		.svc = QCOM_SCM_SVC_PIL,
 		.cmd = QCOM_SCM_PIL_PAS_AUTH_AND_RESET,
 		.arginfo = QCOM_SCM_ARGS(1),
-		.args[0] = pas_id,
+		.args[0] = peripheral,
 		.owner = ARM_SMCCC_OWNER_SIP,
 	};
 	struct qcom_scm_res res;
@@ -779,18 +781,18 @@ EXPORT_SYMBOL_GPL(qcom_scm_pas_auth_and_reset);
 
 /**
  * qcom_scm_pas_shutdown() - Shut down the remote processor
- * @pas_id:	peripheral authentication service id
+ * @peripheral: peripheral id
  *
  * Returns 0 on success.
  */
-int qcom_scm_pas_shutdown(u32 pas_id)
+int qcom_scm_pas_shutdown(u32 peripheral)
 {
 	int ret;
 	struct qcom_scm_desc desc = {
 		.svc = QCOM_SCM_SVC_PIL,
 		.cmd = QCOM_SCM_PIL_PAS_SHUTDOWN,
 		.arginfo = QCOM_SCM_ARGS(1),
-		.args[0] = pas_id,
+		.args[0] = peripheral,
 		.owner = ARM_SMCCC_OWNER_SIP,
 	};
 	struct qcom_scm_res res;
@@ -816,18 +818,18 @@ EXPORT_SYMBOL_GPL(qcom_scm_pas_shutdown);
 /**
  * qcom_scm_pas_supported() - Check if the peripheral authentication service is
  *			      available for the given peripherial
- * @pas_id:	peripheral authentication service id
+ * @peripheral:	peripheral id
  *
  * Returns true if PAS is supported for this peripheral, otherwise false.
  */
-bool qcom_scm_pas_supported(u32 pas_id)
+bool qcom_scm_pas_supported(u32 peripheral)
 {
 	int ret;
 	struct qcom_scm_desc desc = {
 		.svc = QCOM_SCM_SVC_PIL,
 		.cmd = QCOM_SCM_PIL_PAS_IS_SUPPORTED,
 		.arginfo = QCOM_SCM_ARGS(1),
-		.args[0] = pas_id,
+		.args[0] = peripheral,
 		.owner = ARM_SMCCC_OWNER_SIP,
 	};
 	struct qcom_scm_res res;
@@ -960,13 +962,14 @@ bool qcom_scm_set_gpu_smmu_aperture_is_available(void)
 }
 EXPORT_SYMBOL_GPL(qcom_scm_set_gpu_smmu_aperture_is_available);
 
-int qcom_scm_set_gpu_smmu_aperture(unsigned int context_bank)
+static int qcom_scm_gpu_set_aperture(unsigned int reg, unsigned int context_bank)
 {
 	struct qcom_scm_desc desc = {
 		.svc = QCOM_SCM_SVC_MP,
 		.cmd = QCOM_SCM_MP_CP_SMMU_APERTURE_ID,
 		.arginfo = QCOM_SCM_ARGS(4),
-		.args[0] = 0xffff0000 | FIELD_PREP(QCOM_SCM_CP_APERTURE_CONTEXT_MASK, context_bank),
+		.args[0] = 0xffff0000 | FIELD_PREP(GENMASK(15, 8), reg) |
+			   FIELD_PREP(QCOM_SCM_CP_APERTURE_CONTEXT_MASK, context_bank),
 		.args[1] = 0xffffffff,
 		.args[2] = 0xffffffff,
 		.args[3] = 0xffffffff,
@@ -975,7 +978,20 @@ int qcom_scm_set_gpu_smmu_aperture(unsigned int context_bank)
 
 	return qcom_scm_call(__scm->dev, &desc, NULL);
 }
+
+int qcom_scm_set_gpu_smmu_aperture(unsigned int context_bank)
+{
+	return qcom_scm_gpu_set_aperture(0, context_bank);
+}
 EXPORT_SYMBOL_GPL(qcom_scm_set_gpu_smmu_aperture);
+
+int qcom_scm_set_gpu_lpac_smmu_aperture(unsigned int context_bank)
+{
+	if (!FIELD_FIT(QCOM_SCM_CP_APERTURE_CONTEXT_MASK, context_bank))
+		return -EINVAL;
+	return qcom_scm_gpu_set_aperture(1, context_bank);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_set_gpu_lpac_smmu_aperture);
 
 int qcom_scm_iommu_secure_ptbl_size(u32 spare, size_t *size)
 {
@@ -1061,6 +1077,39 @@ int qcom_scm_mem_protect_video_var(u32 cp_start, u32 cp_size,
 }
 EXPORT_SYMBOL_GPL(qcom_scm_mem_protect_video_var);
 
+int qcom_scm_mem_protect_sd_ctrl(u32 devid, const u32 *sids, size_t nr_sids, u32 vmid)
+{
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_MP,
+		.cmd = QCOM_SCM_MP_SD_CTRL,
+		.owner = ARM_SMCCC_OWNER_SIP,
+		.arginfo = QCOM_SCM_ARGS(4, QCOM_SCM_VAL, QCOM_SCM_RW,
+					 QCOM_SCM_VAL, QCOM_SCM_VAL),
+		.args[0] = devid,
+		.args[3] = vmid,
+	};
+	struct qcom_scm_res res;
+	__le32 *list __free(qcom_tzmem) = NULL;
+	size_t i, bytes;
+	int ret;
+
+	if (!qcom_scm_is_available())
+		return -EPROBE_DEFER;
+	if (!nr_sids || !sids || check_mul_overflow(nr_sids, sizeof(*list), &bytes) ||
+	    bytes > SIZE_MAX - (PAGE_SIZE - 1))
+		return -EINVAL;
+	list = qcom_tzmem_alloc(__scm->mempool, bytes, GFP_KERNEL);
+	if (!list)
+		return -ENOMEM;
+	for (i = 0; i < nr_sids; i++)
+		list[i] = cpu_to_le32(sids[i]);
+	desc.args[1] = qcom_tzmem_to_phys(list);
+	desc.args[2] = bytes;
+	ret = qcom_scm_call(__scm->dev, &desc, &res);
+	return ret ?: res.result[0];
+}
+EXPORT_SYMBOL_GPL(qcom_scm_mem_protect_sd_ctrl);
+
 static int __qcom_scm_assign_mem(struct device *dev, phys_addr_t mem_region,
 				 size_t mem_sz, phys_addr_t src, size_t src_sz,
 				 phys_addr_t dest, size_t dest_sz)
@@ -1088,22 +1137,11 @@ static int __qcom_scm_assign_mem(struct device *dev, phys_addr_t mem_region,
 	return ret ? : res.result[0];
 }
 
-/**
- * qcom_scm_assign_mem() - Make a secure call to reassign memory ownership
- * @mem_addr: mem region whose ownership need to be reassigned
- * @mem_sz:   size of the region.
- * @srcvm:    vmid for current set of owners, each set bit in
- *            flag indicate a unique owner
- * @newvm:    array having new owners and corresponding permission
- *            flags
- * @dest_cnt: number of owners in next set.
- *
- * Return negative errno on failure or 0 on success with @srcvm updated.
- */
-int qcom_scm_assign_mem(phys_addr_t mem_addr, size_t mem_sz,
+static int qcom_scm_assign_regions(const struct qcom_scm_mem_region *regions,
+			unsigned int nr_regions,
 			u64 *srcvm,
 			const struct qcom_scm_vmperm *newvm,
-			unsigned int dest_cnt)
+			unsigned int dest_cnt, bool quarantine_on_failure)
 {
 	struct qcom_scm_current_perm_info *destvm;
 	struct qcom_scm_mem_map_info *mem_to_map;
@@ -1114,13 +1152,20 @@ int qcom_scm_assign_mem(phys_addr_t mem_addr, size_t mem_sz,
 	size_t dest_sz;
 	size_t src_sz;
 	size_t ptr_sz;
-	int next_vm;
+	u64 next_vm = 0;
 	__le32 *src;
 	int ret, i, b;
 	u64 srcvm_bits = *srcvm;
 
+	if (!nr_regions || nr_regions > QCOM_SCM_MAX_MEM_REGIONS || !srcvm_bits ||
+	    !dest_cnt || dest_cnt > 64)
+		return -EINVAL;
+	for (i = 0; i < dest_cnt; i++)
+		if ((unsigned int)newvm[i].vmid >= 64)
+			return -EINVAL;
+
 	src_sz = hweight64(srcvm_bits) * sizeof(*src);
-	mem_to_map_sz = sizeof(*mem_to_map);
+	mem_to_map_sz = nr_regions * sizeof(*mem_to_map);
 	dest_sz = dest_cnt * sizeof(*destvm);
 	ptr_sz = ALIGN(src_sz, SZ_64) + ALIGN(mem_to_map_sz, SZ_64) +
 			ALIGN(dest_sz, SZ_64);
@@ -1136,17 +1181,18 @@ int qcom_scm_assign_mem(phys_addr_t mem_addr, size_t mem_sz,
 	src = ptr;
 	i = 0;
 	for (b = 0; b < BITS_PER_TYPE(u64); b++) {
-		if (srcvm_bits & BIT(b))
+		if (srcvm_bits & BIT_ULL(b))
 			src[i++] = cpu_to_le32(b);
 	}
 
 	/* Fill details of mem buff to map */
 	mem_to_map = ptr + ALIGN(src_sz, SZ_64);
 	mem_to_map_phys = ptr_phys + ALIGN(src_sz, SZ_64);
-	mem_to_map->mem_addr = cpu_to_le64(mem_addr);
-	mem_to_map->mem_size = cpu_to_le64(mem_sz);
+	for (i = 0; i < nr_regions; i++) {
+		mem_to_map[i].mem_addr = cpu_to_le64(regions[i].addr);
+		mem_to_map[i].mem_size = cpu_to_le64(regions[i].size);
+	}
 
-	next_vm = 0;
 	/* Fill details of next vmid detail */
 	destvm = ptr + ALIGN(mem_to_map_sz, SZ_64) + ALIGN(src_sz, SZ_64);
 	dest_phys = ptr_phys + ALIGN(mem_to_map_sz, SZ_64) + ALIGN(src_sz, SZ_64);
@@ -1155,7 +1201,7 @@ int qcom_scm_assign_mem(phys_addr_t mem_addr, size_t mem_sz,
 		destvm->perm = cpu_to_le32(newvm->perm);
 		destvm->ctx = 0;
 		destvm->ctx_size = 0;
-		next_vm |= BIT(newvm->vmid);
+		next_vm |= BIT_ULL(newvm->vmid);
 	}
 
 	ret = __qcom_scm_assign_mem(__scm->dev, mem_to_map_phys, mem_to_map_sz,
@@ -1163,13 +1209,189 @@ int qcom_scm_assign_mem(phys_addr_t mem_addr, size_t mem_sz,
 	if (ret) {
 		dev_err(__scm->dev,
 			"Assign memory protection call failed %d\n", ret);
-		return ret;
+		return quarantine_on_failure ? -EADDRNOTAVAIL : ret;
 	}
 
 	*srcvm = next_vm;
 	return 0;
 }
+
+/*
+ * Submit discontiguous extents in one MP_ASSIGN call. An SCM failure leaves
+ * ownership ambiguous; callers must keep these pages out of all allocators.
+ * Errors preparing the call retain their original errno.
+ */
+int qcom_scm_assign_mem_regions(const struct qcom_scm_mem_region *regions,
+				unsigned int nr_regions, u64 srcvm,
+				const struct qcom_scm_vmperm *newvm,
+				unsigned int dest_cnt)
+{
+	return qcom_scm_assign_regions(regions, nr_regions, &srcvm, newvm,
+				       dest_cnt, true);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_assign_mem_regions);
+
+/**
+ * qcom_scm_assign_mem() - Make a secure call to reassign memory ownership
+ * @mem_addr: mem region whose ownership need to be reassigned
+ * @mem_sz:   size of the region.
+ * @srcvm:    vmid for current set of owners, each set bit in
+ *            flag indicate a unique owner
+ * @newvm:    array having new owners and corresponding permission
+ *            flags
+ * @dest_cnt: number of owners in next set.
+ *
+ * Return negative errno on failure or 0 on success with @srcvm updated.
+ */
+int qcom_scm_assign_mem(phys_addr_t mem_addr, size_t mem_sz, u64 *srcvm,
+			const struct qcom_scm_vmperm *newvm,
+			unsigned int dest_cnt)
+{
+	const struct qcom_scm_mem_region region = { mem_addr, mem_sz };
+
+	return qcom_scm_assign_regions(&region, 1, srcvm, newvm, dest_cnt, false);
+}
 EXPORT_SYMBOL_GPL(qcom_scm_assign_mem);
+
+int qcom_scm_get_tz_feat_id_version(u64 feature, u64 *version)
+{
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_INFO,
+		.cmd = QCOM_SCM_INFO_GET_FEAT_VERSION_CMD,
+		.owner = ARM_SMCCC_OWNER_SIP,
+		.arginfo = QCOM_SCM_ARGS(1),
+		.args[0] = feature,
+	};
+	struct qcom_scm_res res;
+	int ret;
+
+	if (!__scm)
+		return -EPROBE_DEFER;
+	if (!version)
+		return -EINVAL;
+	ret = qcom_scm_call(__scm->dev, &desc, &res);
+	if (!ret)
+		*version = res.result[0];
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_get_tz_feat_id_version);
+
+int qcom_scm_register_qsee_log_buf(phys_addr_t buf, size_t len)
+{
+	int ret;
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_QSEELOG,
+		.cmd = QCOM_SCM_QSEELOG_REGISTER,
+		.owner = ARM_SMCCC_OWNER_TRUSTED_OS,
+		.args[0] = buf,
+		.args[1] = len,
+		.arginfo = QCOM_SCM_ARGS(2, QCOM_SCM_RW),
+	};
+	struct qcom_scm_res res;
+
+	if (!__scm)
+		return -EPROBE_DEFER;
+	ret = qcom_scm_call(__scm->dev, &desc, &res);
+
+	return ret ?: res.result[0];
+}
+EXPORT_SYMBOL_GPL(qcom_scm_register_qsee_log_buf);
+
+int qcom_scm_query_encrypted_log_feature(u64 *enabled)
+{
+	int ret;
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_QSEELOG,
+		.cmd = QCOM_SCM_QUERY_ENCR_LOG_FEAT_ID,
+		.owner = ARM_SMCCC_OWNER_TRUSTED_OS
+	};
+	struct qcom_scm_res res;
+
+	if (!__scm)
+		return -EPROBE_DEFER;
+	ret = qcom_scm_call(__scm->dev, &desc, &res);
+	if (!ret && enabled)
+		*enabled = res.result[0];
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_query_encrypted_log_feature);
+
+int qcom_scm_request_encrypted_log(phys_addr_t buf,
+				   size_t len,
+				   uint32_t log_id,
+				   bool is_full_tz_logs_supported,
+				   bool is_full_tz_logs_enabled)
+{
+	int ret;
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_QSEELOG,
+		.cmd = QCOM_SCM_REQUEST_ENCR_LOG_ID,
+		.owner = ARM_SMCCC_OWNER_TRUSTED_OS,
+		.args[0] = buf,
+		.args[1] = len,
+		.args[2] = log_id
+	};
+	struct qcom_scm_res res;
+
+	if (is_full_tz_logs_supported) {
+		if (is_full_tz_logs_enabled) {
+			/* requesting full logs */
+			desc.args[3] = 1;
+		} else {
+			/* requesting incremental logs */
+			desc.args[3] = 0;
+		}
+		desc.arginfo = QCOM_SCM_ARGS(4, QCOM_SCM_RW);
+	} else {
+		desc.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_RW);
+	}
+	if (!__scm)
+		return -EPROBE_DEFER;
+	ret = qcom_scm_call(__scm->dev, &desc, &res);
+
+	return ret ?: res.result[0];
+}
+EXPORT_SYMBOL_GPL(qcom_scm_request_encrypted_log);
+
+int qcom_scm_get_sec_dump_state(u32 *state)
+{
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_UTIL,
+		.cmd = QCOM_SCM_UTIL_GET_SEC_DUMP_STATE,
+		.owner = ARM_SMCCC_OWNER_SIP,
+	};
+	struct qcom_scm_res res;
+	int ret;
+
+	if (!state)
+		return -EINVAL;
+	if (!qcom_scm_is_available())
+		return -EPROBE_DEFER;
+	ret = qcom_scm_call(__scm->dev, &desc, &res);
+	if (!ret)
+		*state = res.result[0];
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_get_sec_dump_state);
+
+int qcom_scm_mem_protect_region_id(phys_addr_t addr, size_t size)
+{
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_MP,
+		.cmd = QCOM_SCM_MP_MEM_PROTECT_REGION_ID,
+		.owner = ARM_SMCCC_OWNER_SIP,
+		.arginfo = QCOM_SCM_ARGS(2),
+		.args = { addr, size },
+	};
+
+	if (!qcom_scm_is_available())
+		return -EPROBE_DEFER;
+	if (!size || addr > PHYS_ADDR_MAX - (size - 1))
+		return -EINVAL;
+	return qcom_scm_call(__scm->dev, &desc, NULL);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_mem_protect_region_id);
 
 /**
  * qcom_scm_ocmem_lock_available() - is OCMEM lock/unlock interface available
@@ -1325,6 +1547,64 @@ int qcom_scm_ice_set_key(u32 index, const u8 *key, u32 key_size,
 	return ret;
 }
 EXPORT_SYMBOL_GPL(qcom_scm_ice_set_key);
+
+/*
+ * Kalama's KeyMint provisions keys. Its UFS HWKM uses the six-argument
+ * ES key-programming service and the two-argument eviction service.
+ */
+bool qcom_scm_ice_hwkm_v2_available(void)
+{
+	return __qcom_scm_is_call_available(__scm->dev, QCOM_SCM_SVC_ES,
+					    QCOM_SCM_ES_CONFIG_SET_ICE_KEY_V2) &&
+	       __qcom_scm_is_call_available(__scm->dev, QCOM_SCM_SVC_ES,
+					    QCOM_SCM_ES_CLEAR_ICE_KEY_V2) &&
+	       __qcom_scm_is_call_available(__scm->dev, QCOM_SCM_SVC_ES,
+					    QCOM_SCM_ES_DERIVE_SW_SECRET);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_ice_hwkm_v2_available);
+
+int qcom_scm_ice_hwkm_v2_set_key(u32 slot, const u8 *key, size_t key_size)
+{
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_ES,
+		.cmd = QCOM_SCM_ES_CONFIG_SET_ICE_KEY_V2,
+		.arginfo = QCOM_SCM_ARGS(6, QCOM_SCM_VAL, QCOM_SCM_RW,
+					 QCOM_SCM_VAL, QCOM_SCM_VAL,
+					 QCOM_SCM_VAL, QCOM_SCM_VAL),
+		.args[0] = slot,
+		.args[2] = key_size,
+		/* HWKM uses zero for cipher, data unit size and storage type. */
+		.owner = ARM_SMCCC_OWNER_SIP,
+	};
+	void *buf __free(qcom_tzmem) =
+		qcom_tzmem_alloc(__scm->mempool, key_size, GFP_KERNEL);
+	int ret;
+
+	if (!buf)
+		return -ENOMEM;
+
+	memcpy(buf, key, key_size);
+	desc.args[1] = qcom_tzmem_to_phys(buf);
+	ret = qcom_scm_call(__scm->dev, &desc, NULL);
+	memzero_explicit(buf, key_size);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_ice_hwkm_v2_set_key);
+
+int qcom_scm_ice_hwkm_v2_clear_key(u32 slot)
+{
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_ES,
+		.cmd = QCOM_SCM_ES_CLEAR_ICE_KEY_V2,
+		.arginfo = QCOM_SCM_ARGS(2),
+		.args[0] = slot,
+		.args[1] = 0,
+		.owner = ARM_SMCCC_OWNER_SIP,
+	};
+
+	return qcom_scm_call(__scm->dev, &desc, NULL);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_ice_hwkm_v2_clear_key);
 
 bool qcom_scm_has_wrapped_key_support(void)
 {
@@ -1625,6 +1905,38 @@ int qcom_scm_iommu_set_pt_format(u32 sec_id, u32 ctx_num, u32 pt_fmt)
 }
 EXPORT_SYMBOL_GPL(qcom_scm_iommu_set_pt_format);
 
+int qcom_scm_camera_protect_phy_lanes(bool protect, u64 regmask)
+{
+	const struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_CAMERA,
+		.cmd = QCOM_SCM_CAMERA_PROTECT_PHY_LANES,
+		.owner = ARM_SMCCC_OWNER_SIP,
+		.arginfo = QCOM_SCM_ARGS(2),
+		.args = { protect, regmask },
+	};
+
+	if (!qcom_scm_is_available())
+		return -EPROBE_DEFER;
+	return qcom_scm_call(__scm->dev, &desc, NULL);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_camera_protect_phy_lanes);
+
+int qcom_scm_smmu_notify_secure_lut(u64 dev_id, bool secure)
+{
+	const struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_SMMU_PROGRAM,
+		.cmd = QCOM_SCM_SMMU_CONFIG_ERRATA1,
+		.owner = ARM_SMCCC_OWNER_SIP,
+		.arginfo = QCOM_SCM_ARGS(2),
+		.args = { dev_id, secure },
+	};
+
+	if (!qcom_scm_is_available())
+		return -EPROBE_DEFER;
+	return qcom_scm_call(__scm->dev, &desc, NULL);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_smmu_notify_secure_lut);
+
 int qcom_scm_qsmmu500_wait_safe_toggle(bool en)
 {
 	struct qcom_scm_desc desc = {
@@ -1773,6 +2085,169 @@ int qcom_scm_lmh_dcvsh(u32 payload_fn, u32 payload_reg, u32 payload_val,
 	return ret;
 }
 EXPORT_SYMBOL_GPL(qcom_scm_lmh_dcvsh);
+
+int qcom_scm_io_reset(void)
+{
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_IO,
+		.cmd = QCOM_SCM_IO_RESET,
+		.owner = ARM_SMCCC_OWNER_SIP,
+		.arginfo = QCOM_SCM_ARGS(2),
+	};
+
+	return qcom_scm_call_atomic(__scm ? __scm->dev : NULL, &desc, NULL);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_io_reset);
+
+bool qcom_scm_dcvs_core_available(void)
+{
+	struct device *dev = __scm ? __scm->dev : NULL;
+
+	return __qcom_scm_is_call_available(dev, QCOM_SCM_SVC_DCVS,
+					    QCOM_SCM_DCVS_INIT) &&
+	       __qcom_scm_is_call_available(dev, QCOM_SCM_SVC_DCVS,
+					    QCOM_SCM_DCVS_UPDATE) &&
+	       __qcom_scm_is_call_available(dev, QCOM_SCM_SVC_DCVS,
+					    QCOM_SCM_DCVS_RESET);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_dcvs_core_available);
+
+/**
+ * qcom_scm_dcvs_ca_available() - check if context aware DCVS operations are
+ * available
+ */
+bool qcom_scm_dcvs_ca_available(void)
+{
+	struct device *dev = __scm ? __scm->dev : NULL;
+
+	return __qcom_scm_is_call_available(dev, QCOM_SCM_SVC_DCVS,
+					    QCOM_SCM_DCVS_INIT_CA_V2) &&
+	       __qcom_scm_is_call_available(dev, QCOM_SCM_SVC_DCVS,
+					    QCOM_SCM_DCVS_UPDATE_CA_V2);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_dcvs_ca_available);
+
+/**
+ * qcom_scm_dcvs_reset()
+ */
+int qcom_scm_dcvs_reset(void)
+{
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_DCVS,
+		.cmd = QCOM_SCM_DCVS_RESET,
+		.owner = ARM_SMCCC_OWNER_SIP
+	};
+
+	return qcom_scm_call(__scm ? __scm->dev : NULL, &desc, NULL);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_dcvs_reset);
+
+/* SCM needs coherent, TrustZone-accessible memory for the GPU frequency
+ * table and the two context-aware governor parameters.
+ */
+static int qcom_scm_dcvs_init_table(unsigned int cmd, const u32 *table,
+				    size_t size, int *version)
+{
+	void *buf __free(qcom_tzmem) = NULL;
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_DCVS,
+		.cmd = cmd,
+		.owner = ARM_SMCCC_OWNER_SIP,
+		.arginfo = QCOM_SCM_ARGS(2, QCOM_SCM_RW, QCOM_SCM_VAL),
+	};
+	struct qcom_scm_res res;
+	int ret;
+
+	if (!__scm)
+		return -EPROBE_DEFER;
+	if (!table || !size)
+		return -EINVAL;
+	buf = qcom_tzmem_alloc(__scm->mempool, size, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	memcpy(buf, table, size);
+	dma_wmb();
+	desc.args[0] = qcom_tzmem_to_phys(buf);
+	desc.args[1] = size;
+	ret = qcom_scm_call(__scm->dev, &desc, &res);
+	if (!ret && version)
+		*version = res.result[0];
+	return ret;
+}
+
+int qcom_scm_dcvs_init_v2(const u32 *table, size_t size, int *version)
+{
+	return qcom_scm_dcvs_init_table(QCOM_SCM_DCVS_INIT_V2, table, size, version);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_dcvs_init_v2);
+
+int qcom_scm_dcvs_init_ca_v2(const u32 *table, size_t size)
+{
+	return qcom_scm_dcvs_init_table(QCOM_SCM_DCVS_INIT_CA_V2, table, size, NULL);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_dcvs_init_ca_v2);
+
+int qcom_scm_dcvs_update(int level, s64 total_time, s64 busy_time)
+{
+	int ret;
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_DCVS,
+		.cmd = QCOM_SCM_DCVS_UPDATE,
+		.owner = ARM_SMCCC_OWNER_SIP,
+		.args[0] = level,
+		.args[1] = total_time,
+		.args[2] = busy_time,
+		.arginfo = QCOM_SCM_ARGS(3),
+	};
+	struct qcom_scm_res res;
+
+	ret = qcom_scm_call_atomic(__scm->dev, &desc, &res);
+
+	return ret ?: (int)res.result[0];
+}
+EXPORT_SYMBOL_GPL(qcom_scm_dcvs_update);
+
+int qcom_scm_dcvs_update_v2(int level, s64 total_time, s64 busy_time)
+{
+	int ret;
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_DCVS,
+		.cmd = QCOM_SCM_DCVS_UPDATE_V2,
+		.owner = ARM_SMCCC_OWNER_SIP,
+		.args[0] = level,
+		.args[1] = total_time,
+		.args[2] = busy_time,
+		.arginfo = QCOM_SCM_ARGS(3),
+	};
+	struct qcom_scm_res res;
+
+	ret = qcom_scm_call(__scm->dev, &desc, &res);
+
+	return ret ?: (int)res.result[0];
+}
+EXPORT_SYMBOL_GPL(qcom_scm_dcvs_update_v2);
+
+int qcom_scm_dcvs_update_ca_v2(int level, s64 total_time, s64 busy_time,
+			       int context_count)
+{
+	int ret;
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_DCVS,
+		.cmd = QCOM_SCM_DCVS_UPDATE_CA_V2,
+		.owner = ARM_SMCCC_OWNER_SIP,
+		.args[0] = level,
+		.args[1] = total_time,
+		.args[2] = busy_time,
+		.args[3] = context_count,
+		.arginfo = QCOM_SCM_ARGS(4),
+	};
+	struct qcom_scm_res res;
+
+	ret = qcom_scm_call(__scm->dev, &desc, &res);
+
+	return ret ?: (int)res.result[0];
+}
+EXPORT_SYMBOL_GPL(qcom_scm_dcvs_update_ca_v2);
 
 int qcom_scm_gpu_init_regs(u32 gpu_req)
 {
@@ -2141,27 +2616,13 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
 
 #endif /* CONFIG_QCOM_QSEECOM */
 
-/**
- * qcom_scm_qtee_invoke_smc() - Invoke a QTEE object.
- * @inbuf: start address of memory area used for inbound buffer.
- * @inbuf_size: size of the memory area used for inbound buffer.
- * @outbuf: start address of memory area used for outbound buffer.
- * @outbuf_size: size of the memory area used for outbound buffer.
- * @result: result of QTEE object invocation.
- * @response_type: response type returned by QTEE.
- *
- * @response_type determines how the contents of @inbuf and @outbuf
- * should be processed.
- *
- * Return: On success, return 0 or <0 on failure.
- */
-int qcom_scm_qtee_invoke_smc(phys_addr_t inbuf, size_t inbuf_size,
+static int qcom_scm_qtee_invoke(u32 cmd, phys_addr_t inbuf, size_t inbuf_size,
 			     phys_addr_t outbuf, size_t outbuf_size,
 			     u64 *result, u64 *response_type)
 {
 	struct qcom_scm_desc desc = {
 		.svc = QCOM_SCM_SVC_SMCINVOKE,
-		.cmd = QCOM_SCM_SMCINVOKE_INVOKE,
+		.cmd = cmd,
 		.owner = ARM_SMCCC_OWNER_TRUSTED_OS,
 		.args[0] = inbuf,
 		.args[1] = inbuf_size,
@@ -2185,7 +2646,39 @@ int qcom_scm_qtee_invoke_smc(phys_addr_t inbuf, size_t inbuf_size,
 
 	return 0;
 }
+
+/**
+ * qcom_scm_qtee_invoke_smc() - Invoke a QTEE object.
+ * @inbuf: start address of memory area used for inbound buffer.
+ * @inbuf_size: size of the memory area used for inbound buffer.
+ * @outbuf: start address of memory area used for outbound buffer.
+ * @outbuf_size: size of the memory area used for outbound buffer.
+ * @result: result of QTEE object invocation.
+ * @response_type: response type returned by QTEE.
+ *
+ * @response_type determines how the contents of @inbuf and @outbuf
+ * should be processed.
+ *
+ * Return: On success, return 0 or <0 on failure.
+ */
+int qcom_scm_qtee_invoke_smc(phys_addr_t inbuf, size_t inbuf_size,
+			     phys_addr_t outbuf, size_t outbuf_size,
+			     u64 *result, u64 *response_type)
+{
+	return qcom_scm_qtee_invoke(QCOM_SCM_SMCINVOKE_INVOKE, inbuf, inbuf_size,
+				    outbuf, outbuf_size, result, response_type);
+}
 EXPORT_SYMBOL(qcom_scm_qtee_invoke_smc);
+
+int qcom_scm_qtee_invoke_smc_legacy(phys_addr_t inbuf, size_t inbuf_size,
+			     phys_addr_t outbuf, size_t outbuf_size,
+			     u64 *result, u64 *response_type)
+{
+	return qcom_scm_qtee_invoke(QCOM_SCM_SMCINVOKE_INVOKE_LEGACY, inbuf, inbuf_size,
+				    outbuf, outbuf_size, result, response_type);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qtee_invoke_smc_legacy);
+
 
 /**
  * qcom_scm_qtee_callback_response() - Submit response for callback request.
@@ -2267,104 +2760,42 @@ bool qcom_scm_is_available(void)
 }
 EXPORT_SYMBOL_GPL(qcom_scm_is_available);
 
-static int qcom_scm_fill_irq_fwspec_params(struct irq_fwspec *fwspec, u32 hwirq)
+static int qcom_scm_assert_valid_wq_ctx(u32 wq_ctx)
 {
-	if (hwirq >= GIC_SPI_BASE && hwirq <= GIC_MAX_SPI) {
-		fwspec->param[0] = GIC_SPI;
-		fwspec->param[1] = hwirq - GIC_SPI_BASE;
-	} else if (hwirq >= GIC_ESPI_BASE && hwirq <= GIC_MAX_ESPI) {
-		fwspec->param[0] = GIC_ESPI;
-		fwspec->param[1] = hwirq - GIC_ESPI_BASE;
-	} else {
-		WARN(1, "Unexpected hwirq: %d\n", hwirq);
-		return -ENXIO;
+	/* FW currently only supports a single wq_ctx (zero).
+	 * TODO: Update this logic to include dynamic allocation and lookup of
+	 * completion structs when FW supports more wq_ctx values.
+	 */
+	if (wq_ctx != 0) {
+		dev_err(__scm->dev, "Firmware unexpectedly passed non-zero wq_ctx\n");
+		return -EINVAL;
 	}
 
-	fwspec->param[2] = IRQ_TYPE_EDGE_RISING;
-	fwspec->param_count = 3;
+	return 0;
+}
+
+int qcom_scm_wait_for_wq_completion(u32 wq_ctx)
+{
+	int ret;
+
+	ret = qcom_scm_assert_valid_wq_ctx(wq_ctx);
+	if (ret)
+		return ret;
+
+	wait_for_completion(&__scm->waitq_comp);
 
 	return 0;
 }
 
-static int qcom_scm_query_waitq_count(struct qcom_scm *scm)
+static int qcom_scm_waitq_wakeup(unsigned int wq_ctx)
 {
-	struct qcom_scm_desc desc = {
-		.svc = QCOM_SCM_SVC_WAITQ,
-		.cmd = QCOM_SCM_WAITQ_GET_INFO,
-		.owner = ARM_SMCCC_OWNER_SIP
-	};
-	struct qcom_scm_res res;
 	int ret;
 
-	ret = qcom_scm_call_atomic(scm->dev, &desc, &res);
+	ret = qcom_scm_assert_valid_wq_ctx(wq_ctx);
 	if (ret)
 		return ret;
 
-	return res.result[0] & GENMASK(7, 0);
-}
-
-static int qcom_scm_get_waitq_irq(struct qcom_scm *scm)
-{
-	struct qcom_scm_desc desc = {
-		.svc = QCOM_SCM_SVC_WAITQ,
-		.cmd = QCOM_SCM_WAITQ_GET_INFO,
-		.owner = ARM_SMCCC_OWNER_SIP
-	};
-	struct device_node *parent_irq_node;
-	struct irq_fwspec fwspec;
-	struct qcom_scm_res res;
-	u32 hwirq;
-	int ret;
-
-	ret = qcom_scm_call_atomic(scm->dev, &desc, &res);
-	if (ret)
-		return ret;
-
-	hwirq = res.result[1] & GENMASK(15, 0);
-	ret = qcom_scm_fill_irq_fwspec_params(&fwspec, hwirq);
-	if (ret)
-		return ret;
-
-	parent_irq_node = of_irq_find_parent(scm->dev->of_node);
-	if (!parent_irq_node)
-		return -ENODEV;
-
-	fwspec.fwnode = of_fwnode_handle(parent_irq_node);
-
-	return irq_create_fwspec_mapping(&fwspec);
-}
-
-static struct completion *qcom_scm_get_completion(struct qcom_scm *scm, u32 wq_ctx)
-{
-	if (WARN_ON_ONCE(wq_ctx >= scm->wq_cnt))
-		return ERR_PTR(-EINVAL);
-
-	return &scm->waitq_comps[wq_ctx];
-}
-
-int qcom_scm_wait_for_wq_completion(struct device *dev, u32 wq_ctx)
-{
-	struct qcom_scm *scm = dev_get_drvdata(dev);
-	struct completion *wq;
-
-	wq = qcom_scm_get_completion(scm, wq_ctx);
-	if (IS_ERR(wq))
-		return PTR_ERR(wq);
-
-	wait_for_completion(wq);
-
-	return 0;
-}
-
-static int qcom_scm_waitq_wakeup(struct qcom_scm *scm, unsigned int wq_ctx)
-{
-	struct completion *wq;
-
-	wq = qcom_scm_get_completion(scm, wq_ctx);
-	if (IS_ERR(wq))
-		return PTR_ERR(wq);
-
-	complete(wq);
+	complete(&__scm->waitq_comp);
 
 	return 0;
 }
@@ -2387,7 +2818,7 @@ static irqreturn_t qcom_scm_irq_handler(int irq, void *data)
 			goto out;
 		}
 
-		ret = qcom_scm_waitq_wakeup(scm, wq_ctx);
+		ret = qcom_scm_waitq_wakeup(wq_ctx);
 		if (ret)
 			goto out;
 	} while (more_pending);
@@ -2440,18 +2871,17 @@ static int qcom_scm_probe(struct platform_device *pdev)
 	struct qcom_tzmem_pool_config pool_config;
 	struct qcom_scm *scm;
 	int irq, ret;
-	int i;
 
 	scm = devm_kzalloc(&pdev->dev, sizeof(*scm), GFP_KERNEL);
 	if (!scm)
 		return -ENOMEM;
 
 	scm->dev = &pdev->dev;
-	platform_set_drvdata(pdev, scm);
 	ret = qcom_scm_find_dload_address(&pdev->dev, &scm->dload_mode_addr);
 	if (ret < 0)
 		return ret;
 
+	init_completion(&scm->waitq_comp);
 	mutex_init(&scm->scm_bw_lock);
 
 	scm->path = devm_of_icc_get(&pdev->dev, NULL);
@@ -2489,11 +2919,9 @@ static int qcom_scm_probe(struct platform_device *pdev)
 				     "Failed to setup the reserved memory region for TZ mem\n");
 
 	ret = qcom_tzmem_enable(scm->dev);
-	if (ret) {
-		ret = dev_err_probe(scm->dev, ret,
-				    "Failed to enable the TrustZone memory allocator\n");
-		goto err_rmem;
-	}
+	if (ret)
+		return dev_err_probe(scm->dev, ret,
+				     "Failed to enable the TrustZone memory allocator\n");
 
 	memset(&pool_config, 0, sizeof(pool_config));
 	pool_config.initial_size = 0;
@@ -2501,26 +2929,11 @@ static int qcom_scm_probe(struct platform_device *pdev)
 	pool_config.max_size = SZ_256K;
 
 	scm->mempool = devm_qcom_tzmem_pool_new(scm->dev, &pool_config);
-	if (IS_ERR(scm->mempool)) {
-		ret = dev_err_probe(scm->dev, PTR_ERR(scm->mempool),
-				    "Failed to create the SCM memory pool\n");
-		goto err_rmem;
-	}
+	if (IS_ERR(scm->mempool))
+		return dev_err_probe(scm->dev, PTR_ERR(scm->mempool),
+				     "Failed to create the SCM memory pool\n");
 
-	ret = qcom_scm_query_waitq_count(scm);
-	scm->wq_cnt = ret < 0 ? QCOM_SCM_DEFAULT_WAITQ_COUNT : ret;
-	scm->waitq_comps = devm_kcalloc(&pdev->dev, scm->wq_cnt, sizeof(*scm->waitq_comps),
-					GFP_KERNEL);
-	if (!scm->waitq_comps)
-		return -ENOMEM;
-
-	for (i = 0; i < scm->wq_cnt; i++)
-		init_completion(&scm->waitq_comps[i]);
-
-	irq = qcom_scm_get_waitq_irq(scm);
-	if (irq < 0)
-		irq = platform_get_irq_optional(pdev, 0);
-
+	irq = platform_get_irq_optional(pdev, 0);
 	if (irq < 0) {
 		if (irq != -ENXIO)
 			return irq;
@@ -2573,10 +2986,6 @@ static int qcom_scm_probe(struct platform_device *pdev)
 	qcom_scm_qtee_init(scm);
 
 	return 0;
-
-err_rmem:
-	of_reserved_mem_device_release(scm->dev);
-	return ret;
 }
 
 static void qcom_scm_shutdown(struct platform_device *pdev)

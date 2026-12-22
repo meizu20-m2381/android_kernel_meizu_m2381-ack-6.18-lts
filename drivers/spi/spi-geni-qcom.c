@@ -383,6 +383,8 @@ static int geni_spi_set_clock_and_bw(struct spi_geni_master *mas,
 
 	/* Set BW quota for CPU as driver supports FIFO mode only. */
 	se->icc_paths[CPU_TO_GENI].avg_bw = Bps_to_icc(mas->cur_speed_hz);
+	if (se->icc_paths[GENI_TO_DDR].path)
+		se->icc_paths[GENI_TO_DDR].avg_bw = Bps_to_icc(mas->cur_speed_hz);
 	ret = geni_icc_set_bw(se);
 	if (ret)
 		return ret;
@@ -657,30 +659,25 @@ static int spi_geni_init(struct spi_geni_master *mas)
 	u32 spi_tx_cfg, fifo_disable;
 	int ret = -ENXIO;
 
-	PM_RUNTIME_ACQUIRE_IF_ENABLED(mas->dev, pm);
-	ret = PM_RUNTIME_ACQUIRE_ERR(&pm);
-	if (ret < 0) {
-		dev_err(mas->dev, "Failed to resume and get %d\n", ret);
-		return ret;
-	}
+	pm_runtime_get_sync(mas->dev);
 
 	proto = geni_se_read_proto(se);
 
 	if (spi->target) {
 		if (proto != GENI_SE_SPI_SLAVE) {
 			dev_err(mas->dev, "Invalid proto %d\n", proto);
-			return -EINVAL;
+			goto out_pm;
 		}
 		spi_slv_setup(mas);
 	} else if (proto == GENI_SE_INVALID_PROTO) {
 		ret = geni_load_se_firmware(se, GENI_SE_SPI);
 		if (ret) {
 			dev_err(mas->dev, "spi master firmware load failed ret: %d\n", ret);
-			return ret;
+			goto out_pm;
 		}
 	} else if (proto != GENI_SE_SPI) {
 		dev_err(mas->dev, "Invalid proto %d\n", proto);
-		return -EINVAL;
+		goto out_pm;
 	}
 	mas->tx_fifo_depth = geni_se_get_tx_fifo_depth(se);
 
@@ -713,7 +710,7 @@ static int spi_geni_init(struct spi_geni_master *mas)
 			dev_dbg(mas->dev, "Using GPI DMA mode for SPI\n");
 			break;
 		} else if (ret == -EPROBE_DEFER) {
-			return ret;
+			goto out_pm;
 		}
 		/*
 		 * in case of failure to get gpi dma channel, we can still do the
@@ -742,6 +739,8 @@ static int spi_geni_init(struct spi_geni_master *mas)
 		writel(spi_tx_cfg, se->base + SE_SPI_TRANS_CFG);
 	}
 
+out_pm:
+	pm_runtime_put(mas->dev);
 	return ret;
 }
 
@@ -1067,6 +1066,8 @@ static int spi_geni_probe(struct platform_device *pdev)
 	void __iomem *base;
 	struct clk *clk;
 	struct device *dev = &pdev->dev;
+	bool legacy = device_is_compatible(dev, "qcom,spi-geni");
+	const char *clk_name = legacy ? "se-clk" : "se";
 
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
@@ -1080,7 +1081,7 @@ static int spi_geni_probe(struct platform_device *pdev)
 	if (IS_ERR(base))
 		return PTR_ERR(base);
 
-	clk = devm_clk_get(dev, "se");
+	clk = devm_clk_get(dev, clk_name);
 	if (IS_ERR(clk))
 		return PTR_ERR(clk);
 
@@ -1097,7 +1098,7 @@ static int spi_geni_probe(struct platform_device *pdev)
 	mas->se.base = base;
 	mas->se.clk = clk;
 
-	ret = devm_pm_opp_set_clkname(&pdev->dev, "se");
+	ret = devm_pm_opp_set_clkname(dev, clk_name);
 	if (ret)
 		return ret;
 	/* OPP table is optional */
@@ -1129,7 +1130,7 @@ static int spi_geni_probe(struct platform_device *pdev)
 	init_completion(&mas->rx_reset_done);
 	spin_lock_init(&mas->lock);
 
-	ret = geni_icc_get(&mas->se, NULL);
+	ret = geni_icc_get(&mas->se, legacy ? "qup-memory" : NULL);
 	if (ret)
 		return ret;
 
@@ -1248,6 +1249,7 @@ static const struct dev_pm_ops spi_geni_pm_ops = {
 
 static const struct of_device_id spi_geni_dt_match[] = {
 	{ .compatible = "qcom,geni-spi" },
+	{ .compatible = "qcom,spi-geni" },
 	{}
 };
 MODULE_DEVICE_TABLE(of, spi_geni_dt_match);

@@ -3431,6 +3431,27 @@ static const char *const m2381_builtin_modules[] = {
 #if IS_BUILTIN(CONFIG_ZSMALLOC)
 	"zsmalloc",
 #endif
+#if IS_BUILTIN(CONFIG_QCOM_SCM)
+	"qcom-scm",
+#endif
+#if IS_BUILTIN(CONFIG_ARM_SMMU)
+	"arm_smmu",
+#endif
+#if IS_BUILTIN(CONFIG_QCOM_SPEC_SYNC)
+	"sync_fence",
+#endif
+#if IS_BUILTIN(CONFIG_QCOM_TMECOM_INTF)
+	"tmecom-intf",
+#endif
+#if IS_BUILTIN(CONFIG_QCOM_INLINE_CRYPTO_ENGINE)
+	"qcom_ice",
+#endif
+#if IS_BUILTIN(CONFIG_I2C_QCOM_GENI)
+	"i2c-qcom-geni",
+#endif
+#if IS_BUILTIN(CONFIG_SPI_QCOM_GENI)
+	"spi-geni-qcom",
+#endif
 };
 
 static bool m2381_modname_eq(const char *a, const char *b)

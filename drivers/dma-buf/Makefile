@@ -16,3 +16,5 @@ dmabuf_selftests-y := \
 	st-dma-resv.o
 
 obj-$(CONFIG_DMABUF_SELFTESTS)	+= dmabuf_selftests.o
+obj-$(CONFIG_QCOM_SPEC_SYNC)	+= sync_fence.o
+sync_fence-y			:= qcom_sync_file.o

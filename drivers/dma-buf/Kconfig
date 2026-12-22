@@ -93,3 +93,9 @@ menuconfig DMABUF_SYSFS_STATS
 source "drivers/dma-buf/heaps/Kconfig"
 
 endmenu
+
+config QCOM_SPEC_SYNC
+	tristate "Qualcomm Speculative Sync Fence"
+	depends on SYNC_FILE
+	help
+	  Qualcomm speculative sync fence support for display/graphics.

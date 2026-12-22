@@ -77,9 +77,6 @@ enum geni_i2c_err_code {
 #define XFER_TIMEOUT		HZ
 #define RST_TIMEOUT		HZ
 
-#define GENI_SE_CLK_32MHZ	(32 * HZ_PER_MHZ)
-#define GENI_SE_CLK_19P2MHZ	19200000UL
-
 struct geni_i2c_dev {
 	struct geni_se se;
 	u32 tx_wm;
@@ -94,7 +91,6 @@ struct geni_i2c_dev {
 	struct clk *core_clk;
 	u32 clk_freq_out;
 	const struct geni_i2c_clk_fld *clk_fld;
-	u32 clk_idx;
 	int suspended;
 	void *dma_buf;
 	size_t xfer_len;
@@ -102,6 +98,7 @@ struct geni_i2c_dev {
 	struct dma_chan *tx_c;
 	struct dma_chan *rx_c;
 	bool no_dma;
+	bool kalama_hub;
 	bool gpi_mode;
 	bool abort_done;
 };
@@ -160,56 +157,36 @@ static const struct geni_i2c_clk_fld geni_i2c_clk_map_19p2mhz[] = {
 
 /* source_clock = 32 MHz */
 static const struct geni_i2c_clk_fld geni_i2c_clk_map_32mhz[] = {
-	{ I2C_MAX_STANDARD_MODE_FREQ, 12, 9, 10, 26 },
-	{ I2C_MAX_FAST_MODE_FREQ, 4, 3, 9, 19 },
+	{ I2C_MAX_STANDARD_MODE_FREQ, 8, 14, 18, 38 },
+	{ I2C_MAX_FAST_MODE_FREQ, 4,  3, 9, 19 },
 	{ I2C_MAX_FAST_MODE_PLUS_FREQ, 2, 3, 5, 15 },
 	{}
+};
+
+static const struct geni_i2c_clk_fld kalama_hub_fast_plus = {
+	I2C_MAX_FAST_MODE_PLUS_FREQ, 1, 3, 9, 18
 };
 
 static int geni_i2c_clk_map_idx(struct geni_i2c_dev *gi2c)
 {
 	const struct geni_i2c_clk_fld *itr;
-	unsigned long req_freq, res_freq;
-	int ret;
 
-	/*
-	 * Use 32 MHz only if already selected, otherwise use 19.2 MHz.
-	 * Preferring 32 MHz merely because DFS supports it breaks I2C
-	 * transfers on X1E80100 CRD.
-	 */
-	if (clk_get_rate(gi2c->se.clk) == GENI_SE_CLK_32MHZ) {
-		req_freq = GENI_SE_CLK_32MHZ;
+	if (gi2c->kalama_hub && gi2c->clk_freq_out == I2C_MAX_FAST_MODE_PLUS_FREQ) {
+		gi2c->clk_fld = &kalama_hub_fast_plus;
+		return 0;
+	}
+	if (clk_get_rate(gi2c->se.clk) == 32 * HZ_PER_MHZ)
 		itr = geni_i2c_clk_map_32mhz;
-	} else {
-		req_freq = GENI_SE_CLK_19P2MHZ;
+	else
 		itr = geni_i2c_clk_map_19p2mhz;
-	}
-
-	ret = geni_se_clk_freq_match(&gi2c->se, req_freq, &gi2c->clk_idx,
-				     &res_freq, true);
-	if (ret)
-		return dev_err_probe(gi2c->se.dev, ret,
-				     "Failed to find SE source clock %lu Hz\n",
-				     req_freq);
-	if (res_freq != req_freq) {
-		dev_err(gi2c->se.dev, "Unsupported SE source clock %lu Hz\n",
-			res_freq);
-		return -EINVAL;
-	}
 
 	while (itr->clk_freq_out != 0) {
 		if (itr->clk_freq_out == gi2c->clk_freq_out) {
 			gi2c->clk_fld = itr;
-			dev_dbg(gi2c->se.dev,
-				"I2C clk selected: freq: %u Hz, clk_idx: %u\n",
-				gi2c->clk_freq_out, gi2c->clk_idx);
 			return 0;
 		}
 		itr++;
 	}
-
-	dev_err(gi2c->se.dev, "Unsupported I2C output frequency %u Hz\n", gi2c->clk_freq_out);
-
 	return -EINVAL;
 }
 
@@ -218,7 +195,8 @@ static void qcom_geni_i2c_conf(struct geni_i2c_dev *gi2c)
 	const struct geni_i2c_clk_fld *itr = gi2c->clk_fld;
 	u32 val;
 
-	writel_relaxed(gi2c->clk_idx, gi2c->se.base + SE_GENI_CLK_SEL);
+	if (!gi2c->kalama_hub)
+		writel_relaxed(0, gi2c->se.base + SE_GENI_CLK_SEL);
 
 	val = (itr->clk_div << CLK_DIV_SHFT) | SER_CLK_EN;
 	writel_relaxed(val, gi2c->se.base + GENI_SER_M_CLK_CFG);
@@ -651,8 +629,11 @@ static int geni_i2c_gpi_xfer(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[], i
 	peripheral.multi_msg = false;
 
 	for (i = 0; i < num; i++) {
+		tx_buf = NULL;
+		rx_buf = NULL;
 		gi2c->cur = &msgs[i];
 		gi2c->err = 0;
+		reinit_completion(&gi2c->done);
 		dev_dbg(gi2c->se.dev, "msg[%d].len:%d\n", i, gi2c->cur->len);
 
 		peripheral.stretch = 0;
@@ -692,8 +673,8 @@ static int geni_i2c_gpi_xfer(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[], i
 	return num;
 
 err:
-	dev_err(gi2c->se.dev, "GPI transfer failed: %d\n", ret);
-	dmaengine_terminate_sync(gi2c->rx_c);
+	dev_err(gi2c->se.dev, "GPI transfer failed: %d (msg[%d/%d] flags:0x%x len:%d)\n",
+		ret, i, num, msgs[i].flags, msgs[i].len);
 	dmaengine_terminate_sync(gi2c->tx_c);
 	geni_i2c_gpi_unmap(gi2c, &msgs[i], tx_buf, tx_addr, rx_buf, rx_addr);
 	return ret;
@@ -740,12 +721,12 @@ static int geni_i2c_xfer(struct i2c_adapter *adap,
 		return ret;
 	}
 
-	qcom_geni_i2c_conf(gi2c);
-
-	if (gi2c->gpi_mode)
+	if (gi2c->gpi_mode) {
 		ret = geni_i2c_gpi_xfer(gi2c, msgs, num);
-	else
+	} else {
+		qcom_geni_i2c_conf(gi2c);
 		ret = geni_i2c_fifo_xfer(gi2c, msgs, num);
+	}
 
 	pm_runtime_put_autosuspend(gi2c->se.dev);
 	gi2c->cur = NULL;
@@ -809,13 +790,16 @@ err_tx:
 	return ret;
 }
 
+static const struct geni_i2c_desc i2c_master_hub;
+
 static int geni_i2c_probe(struct platform_device *pdev)
 {
 	struct geni_i2c_dev *gi2c;
 	u32 proto, tx_depth, fifo_disable;
 	int ret;
 	struct device *dev = &pdev->dev;
-	const struct geni_i2c_desc *desc = NULL;
+	const struct geni_i2c_desc *desc;
+	bool legacy = of_device_is_compatible(dev->of_node, "qcom,i2c-geni");
 
 	gi2c = devm_kzalloc(dev, sizeof(*gi2c), GFP_KERNEL);
 	if (!gi2c)
@@ -827,19 +811,22 @@ static int geni_i2c_probe(struct platform_device *pdev)
 	if (IS_ERR(gi2c->se.base))
 		return PTR_ERR(gi2c->se.base);
 
-	desc = device_get_match_data(&pdev->dev);
+	desc = device_get_match_data(dev);
+	gi2c->kalama_hub = legacy && device_property_read_bool(dev, "qcom,i2c-hub");
+	if (gi2c->kalama_hub)
+		desc = &i2c_master_hub;
 
 	if (desc && desc->has_core_clk) {
-		gi2c->core_clk = devm_clk_get(dev, "core");
+		gi2c->core_clk = devm_clk_get(dev, legacy ? "core-clk" : "core");
 		if (IS_ERR(gi2c->core_clk))
 			return PTR_ERR(gi2c->core_clk);
 	}
 
-	gi2c->se.clk = devm_clk_get(dev, "se");
+	gi2c->se.clk = devm_clk_get(dev, legacy ? "se-clk" : "se");
 	if (IS_ERR(gi2c->se.clk) && !has_acpi_companion(dev))
 		return PTR_ERR(gi2c->se.clk);
 
-	ret = device_property_read_u32(dev, "clock-frequency",
+	ret = device_property_read_u32(dev, legacy ? "qcom,clk-freq-out" : "clock-frequency",
 				       &gi2c->clk_freq_out);
 	if (ret) {
 		dev_info(dev, "Bus frequency not specified, default to 100kHz.\n");
@@ -855,7 +842,8 @@ static int geni_i2c_probe(struct platform_device *pdev)
 
 	ret = geni_i2c_clk_map_idx(gi2c);
 	if (ret)
-		return ret;
+		return dev_err_probe(dev, ret, "Invalid clk frequency %d Hz\n",
+				     gi2c->clk_freq_out);
 
 	gi2c->adap.algo = &geni_i2c_algo;
 	init_completion(&gi2c->done);
@@ -1095,6 +1083,7 @@ static const struct geni_i2c_desc i2c_master_hub = {
 
 static const struct of_device_id geni_i2c_dt_match[] = {
 	{ .compatible = "qcom,geni-i2c" },
+	{ .compatible = "qcom,i2c-geni" },
 	{ .compatible = "qcom,geni-i2c-master-hub", .data = &i2c_master_hub },
 	{}
 };
