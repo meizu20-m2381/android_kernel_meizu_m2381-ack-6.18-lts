@@ -2396,9 +2396,8 @@ int zap_huge_pmd(struct mmu_gather *tlb, struct vm_area_struct *vma,
 				    mapping_can_writeback(vma->vm_file->f_mapping))
 					delay_rmap = tlb_can_delay_rmap();
 			}
-			if (flush_needed && pmd_young(orig_pmd) &&
-			    likely(vma_has_recency(vma)))
-				folio_mark_accessed(folio);
+			if (flush_needed && pmd_young(orig_pmd))
+				folio_mark_accessed_vma(folio, vma);
 		}
 
 		if (delay_rmap) {
