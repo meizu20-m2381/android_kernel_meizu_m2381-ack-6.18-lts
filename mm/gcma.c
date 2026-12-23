@@ -10,6 +10,7 @@
 #include <linux/gcma.h>
 #include <linux/hashtable.h>
 #include <linux/highmem.h>
+#include <linux/mm_inline.h>
 #include <linux/idr.h>
 #include <linux/slab.h>
 #include <linux/xarray.h>
@@ -773,7 +774,7 @@ static void gcma_cc_store_page(int hash_id, struct cleancache_filekey key,
 	struct page *g_page;
 	void *src, *dst;
 	bool is_new = false;
-	bool workingset = PageWorkingset(page);
+	bool workingset = folio_test_workingset(page_folio(page));
 	bool bypass = false;
 	bool allow_nonworkingset = false;
 
