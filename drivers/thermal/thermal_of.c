@@ -89,7 +89,7 @@ static int thermal_of_populate_trip(struct device_node *np,
 		return ret;
 	}
 
-	trip->flags = THERMAL_TRIP_FLAG_RW_TEMP;
+	trip->flags = THERMAL_TRIP_FLAG_RW_TEMP | THERMAL_TRIP_FLAG_RW_HYST;
 
 	trip->priv = np;
 	trace_android_vh_update_thermal_trip_flag(trip);

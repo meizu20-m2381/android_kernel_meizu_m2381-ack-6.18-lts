@@ -555,10 +555,17 @@ void thermal_zone_set_trip_temp(struct thermal_zone_device *tz,
 	 * updated due to the temperature change and the list ordering may need
 	 * to be restored.
 	 */
-	if (tz->temperature >= td->threshold)
-		move_to_trips_reached(tz, td);
-	else
+	if (tz->temperature >= td->threshold) {
+		if (temp > tz->temperature) {
+			if (trip->type == THERMAL_TRIP_PASSIVE && tz->passive > 0)
+				tz->passive--;
+			move_to_trips_high(tz, td);
+		} else {
+			move_to_trips_reached(tz, td);
+		}
+	} else {
 		move_to_trips_high(tz, td);
+	}
 }
 EXPORT_SYMBOL_GPL(thermal_zone_set_trip_temp);
 
@@ -607,6 +614,31 @@ static void thermal_zone_handle_trips(struct thermal_zone_device *tz,
 		td = list_first_entry(&tz->trips_high,
 				      struct thermal_trip_desc, list_node);
 		*high = td->threshold;
+	}
+
+	/*
+	 * Userspace thermal daemons (e.g. Qualcomm thermal-engine-v2) program
+	 * a single writable trip with high = trip->temperature and
+	 * low = trip->temperature - trip->hysteresis to bracket the current
+	 * temperature.  Honor that descending hysteresis boundary on trips in
+	 * trips_high so hardware low interrupts arm and TZ_TRIP_DOWN is emitted.
+	 */
+	list_for_each_entry(td, &tz->trips_high, list_node) {
+		int trip_low;
+
+		if (!(td->trip.flags & THERMAL_TRIP_FLAG_RW_HYST) ||
+		    td->trip.hysteresis <= 0 ||
+		    td->trip.temperature <= THERMAL_TEMP_INVALID)
+			continue;
+
+		trip_low = td->trip.temperature - td->trip.hysteresis;
+		if (tz->temperature < trip_low) {
+			if (tz->last_temperature != THERMAL_TEMP_INVALID &&
+			    tz->last_temperature >= trip_low)
+				thermal_notify_tz_trip_down(tz, &td->trip);
+		} else if (trip_low - 1 > *low) {
+			*low = trip_low - 1;
+		}
 	}
 }
 
