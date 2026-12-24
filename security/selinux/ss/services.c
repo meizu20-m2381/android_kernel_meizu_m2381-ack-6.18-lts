@@ -2181,6 +2181,13 @@ static void security_load_policycaps(struct selinux_policy *policy)
 		WRITE_ONCE(selinux_state.policycap[i],
 			ebitmap_get_bit(&p->policycaps, i));
 
+	WRITE_ONCE(selinux_state.android_netlink_route,
+		   p->android_netlink_route);
+	WRITE_ONCE(selinux_state.android_netlink_getneigh,
+		   p->android_netlink_getneigh);
+	pr_info("SELinux:  android_netlink_route=%d android_netlink_getneigh=%d\n",
+		p->android_netlink_route, p->android_netlink_getneigh);
+
 	for (i = 0; i < ARRAY_SIZE(selinux_policycap_names); i++)
 		pr_info("SELinux:  policy capability %s=%d\n",
 			selinux_policycap_names[i],

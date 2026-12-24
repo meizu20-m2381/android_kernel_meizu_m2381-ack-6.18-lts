@@ -311,6 +311,8 @@ struct policydb {
 
 	unsigned int reject_unknown : 1;
 	unsigned int allow_unknown : 1;
+	unsigned int android_netlink_route : 1;
+	unsigned int android_netlink_getneigh : 1;
 
 	u16 process_class;
 	u32 process_trans_perms;
@@ -339,7 +341,9 @@ extern struct mls_range *policydb_rangetr_search(struct policydb *p,
 extern struct role_trans_datum *
 policydb_roletr_search(struct policydb *p, struct role_trans_key *key);
 
-#define POLICYDB_CONFIG_MLS 1
+#define POLICYDB_CONFIG_MLS                      1
+#define POLICYDB_CONFIG_ANDROID_NETLINK_ROUTE    (1U << 31)
+#define POLICYDB_CONFIG_ANDROID_NETLINK_GETNEIGH (1U << 30)
 
 /* the config flags related to unknown classes/perms are bits 2 and 3 */
 #define REJECT_UNKNOWN 0x00000002
