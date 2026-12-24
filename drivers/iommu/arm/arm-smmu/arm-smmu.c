@@ -2496,11 +2496,9 @@ static void arm_smmu_device_shutdown(struct platform_device *pdev)
 	if (pm_runtime_enabled(smmu->dev))
 		pm_runtime_force_suspend(smmu->dev);
 	else {
-		clk_bulk_disable(smmu->num_clks, smmu->clks);
+		clk_bulk_disable_unprepare(smmu->num_clks, smmu->clks);
 		regulator_bulk_disable(smmu->num_supplies, smmu->supplies);
 	}
-
-	clk_bulk_unprepare(smmu->num_clks, smmu->clks);
 }
 
 static void arm_smmu_device_remove(struct platform_device *pdev)
@@ -2521,7 +2519,7 @@ static int __maybe_unused arm_smmu_runtime_resume(struct device *dev)
 	ret = regulator_bulk_enable(smmu->num_supplies, smmu->supplies);
 	if (ret)
 		return ret;
-	ret = clk_bulk_enable(smmu->num_clks, smmu->clks);
+	ret = clk_bulk_prepare_enable(smmu->num_clks, smmu->clks);
 	if (ret) {
 		regulator_bulk_disable(smmu->num_supplies, smmu->supplies);
 		return ret;
@@ -2538,47 +2536,27 @@ static int __maybe_unused arm_smmu_runtime_suspend(struct device *dev)
 
 	int ret;
 
-	clk_bulk_disable(smmu->num_clks, smmu->clks);
+	clk_bulk_disable_unprepare(smmu->num_clks, smmu->clks);
 	ret = regulator_bulk_disable(smmu->num_supplies, smmu->supplies);
-	if (ret && clk_bulk_enable(smmu->num_clks, smmu->clks))
+	if (ret && clk_bulk_prepare_enable(smmu->num_clks, smmu->clks))
 		dev_err(dev, "failed to restore clocks after suspend error\n");
 	return ret;
 }
 
 static int __maybe_unused arm_smmu_pm_resume(struct device *dev)
 {
-	int ret;
-	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
-
-	ret = clk_bulk_prepare(smmu->num_clks, smmu->clks);
-	if (ret)
-		return ret;
-
 	if (pm_runtime_suspended(dev))
 		return 0;
 
-	ret = arm_smmu_runtime_resume(dev);
-	if (ret)
-		clk_bulk_unprepare(smmu->num_clks, smmu->clks);
-
-	return ret;
+	return arm_smmu_runtime_resume(dev);
 }
 
 static int __maybe_unused arm_smmu_pm_suspend(struct device *dev)
 {
-	int ret = 0;
-	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
-
 	if (pm_runtime_suspended(dev))
-		goto clk_unprepare;
+		return 0;
 
-	ret = arm_smmu_runtime_suspend(dev);
-	if (ret)
-		return ret;
-
-clk_unprepare:
-	clk_bulk_unprepare(smmu->num_clks, smmu->clks);
-	return ret;
+	return arm_smmu_runtime_suspend(dev);
 }
 
 static const struct dev_pm_ops arm_smmu_pm_ops = {
