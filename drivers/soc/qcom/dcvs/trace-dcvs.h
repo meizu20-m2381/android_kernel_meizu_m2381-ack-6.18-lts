@@ -373,6 +373,181 @@ TRACE_EVENT(memlat_adaptive_update,
 		__entry->voted_freq)
 );
 
+#ifndef _TRACE_DCVS_FREQ_CHANGE_DATA
+#define _TRACE_DCVS_FREQ_CHANGE_DATA
+struct memlat_freq_change_data {
+	unsigned int prev_freq;
+	unsigned int new_freq;
+	unsigned int state;
+	int cpu;
+	unsigned int cpu_mhz;
+	unsigned int cpu_khz;
+	unsigned int c0_khz;
+	unsigned int c3_khz;
+	unsigned int c7_khz;
+	unsigned int ipm;
+	unsigned int mpki_x100;
+	unsigned int ipc_x1000;
+	unsigned int stall_pct;
+	bool stall_valid;
+	unsigned long miss;
+	unsigned long inst;
+};
+
+struct bwmon_freq_change_data {
+	unsigned int prev_freq;
+	unsigned int new_freq;
+	unsigned int ab_khz;
+	unsigned int sec_freq;
+	unsigned long meas_mbps;
+	unsigned long req_mbps;
+	unsigned int ab_mbps;
+	unsigned int ib_mbps;
+	unsigned int io_pct;
+	bool sched_boost;
+	bool hyst_en;
+	unsigned int c0_khz;
+	unsigned int c3_khz;
+	unsigned int c7_khz;
+};
+#endif
+
+TRACE_EVENT(memlat_freq_change,
+
+	TP_PROTO(const char *name, const char *reason,
+		 const struct memlat_freq_change_data *d),
+
+	TP_ARGS(name, reason, d),
+
+	TP_STRUCT__entry(
+		__string(name, name)
+		__string(reason, reason)
+		__field(unsigned int, prev_freq)
+		__field(unsigned int, new_freq)
+		__field(unsigned int, state)
+		__field(int, cpu)
+		__field(unsigned int, cpu_mhz)
+		__field(unsigned int, cpu_khz)
+		__field(unsigned int, c0_khz)
+		__field(unsigned int, c3_khz)
+		__field(unsigned int, c7_khz)
+		__field(unsigned int, ipm)
+		__field(unsigned int, mpki_x100)
+		__field(unsigned int, ipc_x1000)
+		__field(unsigned int, stall_pct)
+		__field(bool, stall_valid)
+		__field(unsigned long, miss)
+		__field(unsigned long, inst)
+	),
+
+	TP_fast_assign(
+		__assign_str(name);
+		__assign_str(reason);
+		__entry->prev_freq = d->prev_freq;
+		__entry->new_freq = d->new_freq;
+		__entry->state = d->state;
+		__entry->cpu = d->cpu;
+		__entry->cpu_mhz = d->cpu_mhz;
+		__entry->cpu_khz = d->cpu_khz;
+		__entry->c0_khz = d->c0_khz;
+		__entry->c3_khz = d->c3_khz;
+		__entry->c7_khz = d->c7_khz;
+		__entry->ipm = d->ipm;
+		__entry->mpki_x100 = d->mpki_x100;
+		__entry->ipc_x1000 = d->ipc_x1000;
+		__entry->stall_pct = d->stall_pct;
+		__entry->stall_valid = d->stall_valid;
+		__entry->miss = d->miss;
+		__entry->inst = d->inst;
+	),
+
+	TP_printk("dev=%s dir=%s %u->%u reason=%s state=%s cpu=%d mhz=%u cpu_khz=%u cl_khz=%u/%u/%u ipm=%u mpki_x100=%u ipc_x1000=%u stall=%u stall_valid=%u miss=%lu inst=%lu",
+		__get_str(name),
+		__entry->new_freq > __entry->prev_freq ? "UP" : "DOWN",
+		__entry->prev_freq,
+		__entry->new_freq,
+		__get_str(reason),
+		__entry->state ? "perf" : "normal",
+		__entry->cpu,
+		__entry->cpu_mhz,
+		__entry->cpu_khz,
+		__entry->c0_khz,
+		__entry->c3_khz,
+		__entry->c7_khz,
+		__entry->ipm,
+		__entry->mpki_x100,
+		__entry->ipc_x1000,
+		__entry->stall_pct,
+		__entry->stall_valid,
+		__entry->miss,
+		__entry->inst)
+);
+
+TRACE_EVENT(bw_hwmon_freq_change,
+
+	TP_PROTO(const char *name, const char *reason,
+		 const struct bwmon_freq_change_data *d),
+
+	TP_ARGS(name, reason, d),
+
+	TP_STRUCT__entry(
+		__string(name, name)
+		__string(reason, reason)
+		__field(unsigned int, prev_freq)
+		__field(unsigned int, new_freq)
+		__field(unsigned int, ab_khz)
+		__field(unsigned int, sec_freq)
+		__field(unsigned long, meas_mbps)
+		__field(unsigned long, req_mbps)
+		__field(unsigned int, ab_mbps)
+		__field(unsigned int, ib_mbps)
+		__field(unsigned int, io_pct)
+		__field(bool, sched_boost)
+		__field(bool, hyst_en)
+		__field(unsigned int, c0_khz)
+		__field(unsigned int, c3_khz)
+		__field(unsigned int, c7_khz)
+	),
+
+	TP_fast_assign(
+		__assign_str(name);
+		__assign_str(reason);
+		__entry->prev_freq = d->prev_freq;
+		__entry->new_freq = d->new_freq;
+		__entry->ab_khz = d->ab_khz;
+		__entry->sec_freq = d->sec_freq;
+		__entry->meas_mbps = d->meas_mbps;
+		__entry->req_mbps = d->req_mbps;
+		__entry->ab_mbps = d->ab_mbps;
+		__entry->ib_mbps = d->ib_mbps;
+		__entry->io_pct = d->io_pct;
+		__entry->sched_boost = d->sched_boost;
+		__entry->hyst_en = d->hyst_en;
+		__entry->c0_khz = d->c0_khz;
+		__entry->c3_khz = d->c3_khz;
+		__entry->c7_khz = d->c7_khz;
+	),
+
+	TP_printk("dev=%s dir=%s %u->%u ab_khz=%u sec=%u reason=%s meas_mbps=%lu req_mbps=%lu ab_mbps=%u ib_mbps=%u io_pct=%u sched_boost=%u hyst=%u cl_khz=%u/%u/%u",
+		__get_str(name),
+		__entry->new_freq > __entry->prev_freq ? "UP" : "DOWN",
+		__entry->prev_freq,
+		__entry->new_freq,
+		__entry->ab_khz,
+		__entry->sec_freq,
+		__get_str(reason),
+		__entry->meas_mbps,
+		__entry->req_mbps,
+		__entry->ab_mbps,
+		__entry->ib_mbps,
+		__entry->io_pct,
+		__entry->sched_boost,
+		__entry->hyst_en,
+		__entry->c0_khz,
+		__entry->c3_khz,
+		__entry->c7_khz)
+);
+
 #endif /* _TRACE_DCVS_H */
 
 #undef TRACE_INCLUDE_PATH

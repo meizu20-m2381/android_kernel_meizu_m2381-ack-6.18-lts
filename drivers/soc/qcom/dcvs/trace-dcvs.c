@@ -16,3 +16,5 @@ EXPORT_TRACEPOINT_SYMBOL(memlat_spm_update);
 EXPORT_TRACEPOINT_SYMBOL(bw_hwmon_meas);
 EXPORT_TRACEPOINT_SYMBOL(bw_hwmon_update);
 EXPORT_TRACEPOINT_SYMBOL(bw_hwmon_debug);
+EXPORT_TRACEPOINT_SYMBOL(memlat_freq_change);
+EXPORT_TRACEPOINT_SYMBOL(bw_hwmon_freq_change);

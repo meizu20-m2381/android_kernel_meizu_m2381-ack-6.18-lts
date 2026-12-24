@@ -608,15 +608,51 @@ static unsigned long to_mbps_zone(struct hwmon_node *node, unsigned long mbps)
 	return KHZ_TO_MBPS(node->max_freq, node->hw->dcvs_width);
 }
 
+struct bwmon_vote_info {
+	unsigned long meas_mbps;
+	unsigned long req_mbps;
+	unsigned int io_percent;
+	bool hyst_en;
+	bool hyst_applied;
+	bool wake_up;
+};
+
+static inline u32 bwmon_read_cpu_khz(int cpu)
+{
+	struct cpufreq_policy *policy;
+
+	if (cpu < 0 || !cpu_possible(cpu))
+		return 0;
+	policy = cpufreq_cpu_get_raw(cpu);
+	return policy ? READ_ONCE(policy->cur) : 0;
+}
+
+static inline u32 bwmon_read_cluster_khz(int first_cpu, int last_cpu)
+{
+	int cpu;
+	u32 khz;
+
+	for (cpu = first_cpu; cpu <= last_cpu; cpu++) {
+		if (!cpu_online(cpu))
+			continue;
+		khz = bwmon_read_cpu_khz(cpu);
+		if (khz)
+			return khz;
+	}
+	return 0;
+}
+
 #define HIST_PEAK_TOL	75
 static unsigned long get_bw_and_set_irq(struct hwmon_node *node,
-					struct dcvs_freq *freq_mbps)
+					struct dcvs_freq *freq_mbps,
+					struct bwmon_vote_info *info)
 {
 	unsigned long meas_mbps, thres, flags, req_mbps, adj_mbps;
 	unsigned long meas_mbps_zone;
 	unsigned long hist_lo_tol, hyst_lo_tol;
 	struct bw_hwmon *hw = node->hw;
 	unsigned int new_bw, io_percent = node->io_percent;
+	bool hyst_applied = false;
 	ktime_t ts;
 	unsigned int ms = 0;
 
@@ -723,10 +759,16 @@ static unsigned long get_bw_and_set_irq(struct hwmon_node *node,
 
 	if (node->hyst_en) {
 		if (meas_mbps > node->idle_mbps) {
-			req_mbps = max(req_mbps, node->hyst_mbps);
+			if (node->hyst_mbps > req_mbps) {
+				req_mbps = node->hyst_mbps;
+				hyst_applied = true;
+			}
 			node->idle_en = node->idle_length;
 		} else if (node->idle_en) {
-			req_mbps = max(req_mbps, node->hyst_mbps);
+			if (node->hyst_mbps > req_mbps) {
+				req_mbps = node->hyst_mbps;
+				hyst_applied = true;
+			}
 			node->idle_en--;
 		}
 	}
@@ -757,6 +799,15 @@ static unsigned long get_bw_and_set_irq(struct hwmon_node *node,
 	} else {
 		node->down_cnt = node->down_count;
 		node->bytes = hw->set_thres(hw, thres);
+	}
+
+	if (info) {
+		info->meas_mbps = meas_mbps;
+		info->req_mbps = req_mbps;
+		info->io_percent = io_percent;
+		info->hyst_en = node->hyst_en > 0;
+		info->hyst_applied = hyst_applied;
+		info->wake_up = (node->wake == UP_WAKE);
 	}
 
 	node->wake = 0;
@@ -841,20 +892,26 @@ static bool bwmon_update_cur_freq(struct hwmon_node *node)
 {
 	struct bw_hwmon *hw = node->hw;
 	struct dcvs_freq new_freq;
+	struct bwmon_vote_info info;
 	u32 primary_ib_mbps, primary_ab_mbps;
+	u32 prev_ib = node->cur_freqs[0].ib;
+	u32 pre_min_ib, pre_boost_ib;
+	bool trace_en = trace_bw_hwmon_freq_change_enabled();
 	bool ret = false;
 
-	get_bw_and_set_irq(node, &new_freq);
+	get_bw_and_set_irq(node, &new_freq, trace_en ? &info : NULL);
 
 	/* first convert freq from mbps to khz */
 	primary_ab_mbps = new_freq.ab;
 	new_freq.ab = MBPS_TO_KHZ(new_freq.ab, hw->dcvs_width);
 	new_freq.ib = MBPS_TO_KHZ(new_freq.ib, hw->dcvs_width);
+	pre_min_ib = new_freq.ib;
 	new_freq.ib = max(new_freq.ib, node->min_freq);
 	if (node->bypass_max_freq)
 		new_freq.ib = min(new_freq.ib, node->hw_max_freq);
 	else
 		new_freq.ib = min(new_freq.ib, node->max_freq);
+	pre_boost_ib = new_freq.ib;
 	/* sched_boost_freq is intentionally not limited by max_freq */
 	if (node->cur_sched_boost)
 		new_freq.ib = max(new_freq.ib, node->sched_boost_freq);
@@ -886,6 +943,43 @@ static bool bwmon_update_cur_freq(struct hwmon_node *node)
 							node->second_ab_scale, 100);
 		}
 		ret = true;
+	}
+
+	if (trace_en && new_freq.ib != prev_ib) {
+		const char *reason;
+
+		if (node->cur_sched_boost && pre_boost_ib < node->sched_boost_freq)
+			reason = "sched_boost";
+		else if (pre_min_ib < node->min_freq)
+			reason = "min_floor";
+		else if (info.hyst_applied)
+			reason = "hyst";
+		else if (info.wake_up)
+			reason = "bw_up_wake";
+		else if (new_freq.ib > prev_ib)
+			reason = "bw_up";
+		else
+			reason = "bw_down";
+
+		struct bwmon_freq_change_data td = {
+			.prev_freq = prev_ib,
+			.new_freq = new_freq.ib,
+			.ab_khz = new_freq.ab,
+			.sec_freq = hw->second_vote_supported ?
+				    node->cur_freqs[1].ib : 0,
+			.meas_mbps = info.meas_mbps,
+			.req_mbps = info.req_mbps,
+			.ab_mbps = primary_ab_mbps,
+			.ib_mbps = primary_ib_mbps,
+			.io_pct = info.io_percent,
+			.sched_boost = node->cur_sched_boost,
+			.hyst_en = info.hyst_en,
+			.c0_khz = bwmon_read_cluster_khz(0, 2),
+			.c3_khz = bwmon_read_cluster_khz(3, 6),
+			.c7_khz = bwmon_read_cluster_khz(7, 7),
+		};
+
+		trace_bw_hwmon_freq_change(dev_name(hw->dev), reason, &td);
 	}
 
 	if (hw->second_vote_supported)

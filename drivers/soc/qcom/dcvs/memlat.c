@@ -1598,6 +1598,31 @@ static void calculate_sampling_stats(void)
 	}
 }
 
+static inline u32 memlat_read_cpu_khz(int cpu)
+{
+	struct cpufreq_policy *policy;
+
+	if (cpu < 0 || !cpu_possible(cpu))
+		return 0;
+	policy = cpufreq_cpu_get_raw(cpu);
+	return policy ? READ_ONCE(policy->cur) : 0;
+}
+
+static inline u32 memlat_read_cluster_khz(int first_cpu, int last_cpu)
+{
+	int cpu;
+	u32 khz;
+
+	for (cpu = first_cpu; cpu <= last_cpu; cpu++) {
+		if (!cpu_online(cpu))
+			continue;
+		khz = memlat_read_cpu_khz(cpu);
+		if (khz)
+			return khz;
+	}
+	return 0;
+}
+
 static inline void set_higher_freq(int *max_cpu, int cpu, u32 *max_cpufreq,
 			    u32 cpufreq)
 {
@@ -2033,6 +2058,67 @@ static void calculate_mon_sampling_freq(struct memlat_mon *mon)
 			trace_memlat_adaptive_update(dev_name(mon->dev), trig_cpu,
 				cur_state, reason, trig_mhz, trig_ipm, trig_mpki,
 				trig_ipc, trig_stall, trig_miss, normal_freq, max_memfreq);
+		}
+	}
+
+	if (trace_memlat_freq_change_enabled() && max_memfreq != mon->cur_freq) {
+		bool use_trig = (reason == MEMLAT_VOTE_ADAPTIVE_PERF && trig_cpu >= 0);
+		int log_cpu = use_trig ? trig_cpu : max_cpu;
+		u32 log_mhz, log_ipm, log_mpki, log_ipc, log_stall;
+		u64 log_miss, log_inst;
+		bool log_stall_valid;
+
+		if (use_trig) {
+			log_mhz = trig_mhz;
+			log_ipm = trig_ipm;
+			log_ipc = trig_ipc;
+			log_stall = trig_stall;
+			log_stall_valid = trig_stall_valid;
+			log_miss = trig_miss;
+			log_inst = trig_inst;
+		} else {
+			stats = per_cpu(sampling_stats, log_cpu);
+			log_mhz = stats->freq_mhz;
+			log_ipm = stats->ipm[hw];
+			log_miss = stats->delta.grp_ctrs[hw][MISS_IDX];
+			log_inst = stats->delta.common_ctrs[INST_IDX];
+			if (static_branch_unlikely(&memlat_telemetry_key)) {
+				log_ipc = READ_ONCE(stats->ipc_x1000);
+				log_stall = READ_ONCE(stats->mem_stall_pct);
+				log_stall_valid = READ_ONCE(stats->mem_stall_valid);
+			} else {
+				u64 cyc = stats->delta.common_ctrs[CYC_IDX];
+
+				log_ipc = cyc ? (u32)min_t(u64,
+					div64_u64(log_inst * 1000ULL, cyc),
+					U32_MAX) : 0;
+				log_stall = 0;
+				log_stall_valid = false;
+			}
+		}
+		log_mpki = memlat_calc_mpki_x100(log_miss, log_inst);
+		{
+			struct memlat_freq_change_data td = {
+				.prev_freq = mon->cur_freq,
+				.new_freq = max_memfreq,
+				.state = cur_state,
+				.cpu = log_cpu,
+				.cpu_mhz = log_mhz,
+				.cpu_khz = memlat_read_cpu_khz(log_cpu),
+				.c0_khz = memlat_read_cluster_khz(0, 2),
+				.c3_khz = memlat_read_cluster_khz(3, 6),
+				.c7_khz = memlat_read_cluster_khz(7, 7),
+				.ipm = log_ipm,
+				.mpki_x100 = log_mpki,
+				.ipc_x1000 = log_ipc,
+				.stall_pct = log_stall,
+				.stall_valid = log_stall_valid,
+				.miss = log_miss,
+				.inst = log_inst,
+			};
+
+			trace_memlat_freq_change(dev_name(mon->dev),
+				memlat_reason_names[reason], &td);
 		}
 	}
 
