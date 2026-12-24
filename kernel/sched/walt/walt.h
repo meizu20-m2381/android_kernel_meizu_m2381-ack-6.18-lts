@@ -1648,6 +1648,9 @@ static inline bool is_large_cpu_cap_low(void)
 
 extern void update_smart_freq_capacities(void);
 extern void update_cpu_capacity_helper(int cpu);
+extern bool walt_sf_cap_update_busy_gate(int cpu);
+extern unsigned int sysctl_sched_sf_cap_busy_enter_pct[MAX_CLUSTERS];
+extern unsigned int sysctl_sched_sf_cap_busy_exit_pct[MAX_CLUSTERS];
 extern void smart_freq_update_for_all_cluster(u64 wallclock, uint32_t reasons);
 extern void smart_freq_update_reason_common(u64 window_start, int nr_big, u32 wakeup_ctr_sum);
 extern void smart_freq_init(const char *name);

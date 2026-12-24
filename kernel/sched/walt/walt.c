@@ -4553,6 +4553,64 @@ static inline void irq_work_restrict_to_mig_clusters(cpumask_t *lock_cpus)
 	}
 }
 
+static DEFINE_PER_CPU(bool, sf_cap_busy_active);
+
+static unsigned int walt_cpu_wall_busy_pct_lockless(int cpu)
+{
+	struct walt_rq *wrq = &per_cpu(walt_rq, cpu);
+	struct walt_sched_cluster *cluster = cpu_cluster(cpu);
+	u64 busy_scaled;
+	unsigned long util, cur_cap;
+	unsigned int cur_freq;
+
+	if (!cluster || !cluster->max_possible_freq)
+		return 0;
+
+	busy_scaled = READ_ONCE(wrq->prev_runnable_sum) +
+		      READ_ONCE(wrq->grp_time.prev_runnable_sum);
+	util = scale_time_to_util(busy_scaled);
+	cur_freq = cpufreq_cpu_real_freq(cpu) ?: READ_ONCE(cluster->cur_freq);
+	if (!cur_freq || cur_freq > cluster->max_possible_freq)
+		cur_freq = cluster->max_possible_freq;
+	cur_cap = mult_frac(arch_scale_cpu_capacity(cpu), cur_freq,
+			    cluster->max_possible_freq);
+	if (!cur_cap)
+		return 0;
+	if (util >= cur_cap)
+		return 100;
+	return (unsigned int)div64_ul(util * 100ULL, cur_cap);
+}
+
+bool walt_sf_cap_update_busy_gate(int cpu)
+{
+	struct walt_sched_cluster *cluster = cpu_cluster(cpu);
+	bool old_active = READ_ONCE(per_cpu(sf_cap_busy_active, cpu));
+	unsigned int enter_pct, exit_pct, pct;
+	bool new_active;
+
+	if (!cluster || cluster->id < 0 || cluster->id >= MAX_CLUSTERS)
+		return false;
+
+	enter_pct = READ_ONCE(sysctl_sched_sf_cap_busy_enter_pct[cluster->id]);
+	exit_pct = READ_ONCE(sysctl_sched_sf_cap_busy_exit_pct[cluster->id]);
+
+	/* Both 0 disables busy gating on this cluster (upstream unconditional cap). */
+	if (enter_pct == 0 && exit_pct == 0) {
+		new_active = true;
+	} else {
+		if (exit_pct > enter_pct)
+			exit_pct = enter_pct;
+		pct = walt_cpu_wall_busy_pct_lockless(cpu);
+		new_active = old_active ? (pct >= exit_pct) : (pct > enter_pct);
+	}
+
+	if (new_active != old_active) {
+		WRITE_ONCE(per_cpu(sf_cap_busy_active, cpu), new_active);
+		return true;
+	}
+	return false;
+}
+
 void update_cpu_capacity_helper(int cpu)
 {
 	unsigned long fmax_capacity = arch_scale_cpu_capacity(cpu);
@@ -4573,11 +4631,18 @@ void update_cpu_capacity_helper(int cpu)
 	thermal_cap = fmax_capacity - thermal_pressure;
 
 	cluster = cpu_cluster(cpu);
-	/* reduce the fmax_capacity under cpufreq constraints, honoring coupled real freq */
+	/*
+	 * Reduce fmax_capacity under cpufreq constraints, honoring coupled real freq.
+	 * Only apply smart_freq soft cap when CPU wall-clock busy > 40% (exit < 30%)
+	 * so idle/lightly-loaded cores remain eligible for high-IPC tasks.
+	 */
 	{
-		unsigned int limit_freq = min(cluster->walt_internal_freq_limit,
-					      cluster->max_freq);
+		unsigned int limit_freq = cluster->max_freq;
 		unsigned int real_freq = cpufreq_cpu_real_freq(cpu);
+
+		walt_sf_cap_update_busy_gate(cpu);
+		if (READ_ONCE(per_cpu(sf_cap_busy_active, cpu)))
+			limit_freq = min(cluster->walt_internal_freq_limit, limit_freq);
 
 		if (real_freq > limit_freq)
 			limit_freq = min(real_freq, cluster->max_possible_freq);

@@ -103,6 +103,8 @@ unsigned int sysctl_ed_boost_pct;
 unsigned int sysctl_em_inflate_pct;
 unsigned int sysctl_em_inflate_thres;
 unsigned int sysctl_sched_coupled_eas = 1;
+unsigned int sysctl_sched_sf_cap_busy_enter_pct[MAX_CLUSTERS] = { [0 ... MAX_CLUSTERS - 1] = 40 };
+unsigned int sysctl_sched_sf_cap_busy_exit_pct[MAX_CLUSTERS] = { [0 ... MAX_CLUSTERS - 1] = 30 };
 unsigned int sysctl_sched_heavy_nr;
 unsigned int sysctl_max_freq_partial_halt;
 unsigned int sysctl_freq_cap[MAX_CLUSTERS];
@@ -1744,6 +1746,22 @@ static struct ctl_table input_boost_sysctls[] = {
 	},
 };
 
+static int sched_sf_cap_busy_handler(const struct ctl_table *table, int write,
+				     void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	int ret, cpu;
+
+	ret = proc_dointvec_minmax(table, write, buffer, lenp, ppos);
+	if (ret || !write)
+		return ret;
+
+	if (!unlikely(walt_disabled)) {
+		for_each_possible_cpu(cpu)
+			update_cpu_capacity_helper(cpu);
+	}
+	return 0;
+}
+
 static struct ctl_table walt_table[] = {
 	{
 		.procname	= "sched_user_hint",
@@ -2236,6 +2254,24 @@ static struct ctl_table walt_table[] = {
 		.proc_handler	= proc_douintvec_minmax,
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= SYSCTL_ONE,
+	},
+	{
+		.procname	= "sched_sf_cap_busy_enter_pct",
+		.data		= &sysctl_sched_sf_cap_busy_enter_pct,
+		.maxlen		= sizeof(unsigned int) * MAX_CLUSTERS,
+		.mode		= 0644,
+		.proc_handler	= sched_sf_cap_busy_handler,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= &one_hundred,
+	},
+	{
+		.procname	= "sched_sf_cap_busy_exit_pct",
+		.data		= &sysctl_sched_sf_cap_busy_exit_pct,
+		.maxlen		= sizeof(unsigned int) * MAX_CLUSTERS,
+		.mode		= 0644,
+		.proc_handler	= sched_sf_cap_busy_handler,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= &one_hundred,
 	},
 	{
 		.procname	= "sched_heavy_nr",
