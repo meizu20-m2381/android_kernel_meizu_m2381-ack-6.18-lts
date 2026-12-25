@@ -275,6 +275,10 @@ static int __thermal_zone_device_set_mode(struct thermal_zone_device *tz,
 	}
 
 	tz->mode = mode;
+	if (mode == THERMAL_DEVICE_DISABLED) {
+		tz->prev_low_trip = -INT_MAX;
+		tz->prev_high_trip = INT_MAX;
+	}
 
 	return 0;
 }
