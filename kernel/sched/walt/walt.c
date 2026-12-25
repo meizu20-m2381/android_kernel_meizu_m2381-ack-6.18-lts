@@ -4611,11 +4611,93 @@ bool walt_sf_cap_update_busy_gate(int cpu)
 	return false;
 }
 
+static unsigned int walt_coupled_max_freq(int cpu,
+					  struct walt_sched_cluster *cluster)
+{
+	unsigned int max_freq = READ_ONCE(cluster->max_freq);
+	int peer_cpu = -1;
+
+	cpufreq_cpu_predict_peer_freq(cpu, 0, &peer_cpu);
+	if (peer_cpu >= 0 && peer_cpu < nr_cpu_ids) {
+		struct walt_sched_cluster *peer = cpu_cluster(peer_cpu);
+
+		if (peer && peer != cluster) {
+			unsigned int peer_max = READ_ONCE(peer->max_freq);
+			unsigned int coupled;
+
+			if (peer_max) {
+				coupled = cpufreq_cpu_predict_peer_freq(peer_cpu,
+									peer_max,
+									NULL);
+				if (coupled > max_freq)
+					max_freq = coupled;
+			}
+		}
+	}
+
+	if (cluster->max_possible_freq && max_freq > cluster->max_possible_freq)
+		max_freq = cluster->max_possible_freq;
+	return max_freq;
+}
+
+static unsigned int walt_apply_low_freq_cap_boost(unsigned int freq,
+						  unsigned int max_possible_freq)
+{
+	unsigned int boost_pct = READ_ONCE(sysctl_sched_freq_cap_boost_pct);
+	unsigned int stop_pct = READ_ONCE(sysctl_sched_freq_cap_boost_stop_pct);
+	unsigned int stop_freq, delta;
+
+	if (!boost_pct || !stop_pct || !max_possible_freq)
+		return freq;
+
+	stop_freq = (unsigned int)DIV_ROUND_UP_ULL((u64)max_possible_freq * stop_pct, 100);
+	if (!stop_freq || freq >= stop_freq)
+		return freq;
+
+	delta = (unsigned int)DIV_ROUND_UP_ULL(
+		(u64)max_possible_freq * boost_pct * (stop_freq - freq),
+		(u64)100 * stop_freq);
+	return min_t(unsigned int, freq + delta, max_possible_freq);
+}
+
+static unsigned long walt_freq_to_cap(struct walt_sched_cluster *cluster,
+				      unsigned int limit_freq,
+				      unsigned long arch_cap,
+				      unsigned long thermal_cap)
+{
+	unsigned long cap = arch_cap;
+
+	if (limit_freq && cluster->max_possible_freq &&
+	    limit_freq < cluster->max_possible_freq) {
+		unsigned int eff_freq = walt_apply_low_freq_cap_boost(
+			limit_freq, cluster->max_possible_freq);
+
+		if (eff_freq < cluster->max_possible_freq)
+			cap = mult_frac(arch_cap, eff_freq,
+					cluster->max_possible_freq);
+	}
+
+	if (READ_ONCE(sysctl_sched_freq_cap_floor_little) &&
+	    cluster->id > 0 && sched_cluster[0]) {
+		int little_cpu = cluster_first_cpu(sched_cluster[0]);
+
+		if (little_cpu >= 0 && little_cpu < nr_cpu_ids) {
+			unsigned long little_cap = arch_scale_cpu_capacity(little_cpu);
+
+			if (cap < little_cap)
+				cap = little_cap;
+		}
+	}
+
+	return min(cap, thermal_cap);
+}
+
 void update_cpu_capacity_helper(int cpu)
 {
-	unsigned long fmax_capacity = arch_scale_cpu_capacity(cpu);
+	unsigned long arch_cap = arch_scale_cpu_capacity(cpu);
 	unsigned long thermal_pressure = arch_scale_hw_pressure(cpu);
-	unsigned long thermal_cap, old;
+	unsigned long thermal_cap, pre_sf_cap, final_cap, old;
+	unsigned int base_limit, real_freq, limit_freq;
 	struct walt_sched_cluster *cluster;
 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu);
 
@@ -4628,38 +4710,41 @@ void update_cpu_capacity_helper(int cpu)
 	 * curr_cap_as_per_thermal = cpu_scale - thermal_pressure.
 	 */
 
-	thermal_cap = fmax_capacity - thermal_pressure;
-
+	thermal_cap = arch_cap - thermal_pressure;
 	cluster = cpu_cluster(cpu);
+
 	/*
-	 * Reduce fmax_capacity under cpufreq constraints, honoring coupled real freq.
-	 * Only apply smart_freq soft cap when CPU wall-clock busy > 40% (exit < 30%)
-	 * so idle/lightly-loaded cores remain eligible for high-IPC tasks.
+	 * Derive base capacity from coupled scaling_max_freq (honoring real_freq
+	 * if higher), with optional low-freq boost and little-cluster floor.
+	 * Record pre_smart_freq_capacity before smart_freq soft cap so
+	 * is_smart_freq_limiting() only triggers when smart_freq actually caps.
 	 */
-	{
-		unsigned int limit_freq = cluster->max_freq;
-		unsigned int real_freq = cpufreq_cpu_real_freq(cpu);
+	base_limit = walt_coupled_max_freq(cpu, cluster);
+	real_freq = cpufreq_cpu_real_freq(cpu);
+	if (real_freq > base_limit)
+		base_limit = min(real_freq, cluster->max_possible_freq);
 
-		walt_sf_cap_update_busy_gate(cpu);
-		if (READ_ONCE(per_cpu(sf_cap_busy_active, cpu)))
-			limit_freq = min(cluster->walt_internal_freq_limit, limit_freq);
+	pre_sf_cap = walt_freq_to_cap(cluster, base_limit, arch_cap, thermal_cap);
 
+	limit_freq = base_limit;
+	walt_sf_cap_update_busy_gate(cpu);
+	if (READ_ONCE(per_cpu(sf_cap_busy_active, cpu)) &&
+	    cluster->walt_internal_freq_limit < limit_freq) {
+		limit_freq = cluster->walt_internal_freq_limit;
 		if (real_freq > limit_freq)
 			limit_freq = min(real_freq, cluster->max_possible_freq);
-
-		if (limit_freq && limit_freq < cluster->max_possible_freq)
-			fmax_capacity = mult_frac(fmax_capacity,
-						  limit_freq,
-						  cluster->max_possible_freq);
 	}
 
+	final_cap = (limit_freq == base_limit) ?
+		    pre_sf_cap :
+		    walt_freq_to_cap(cluster, limit_freq, arch_cap, thermal_cap);
+
 	old = capacity_orig_of(cpu);
-	wrq->cpu_capacity_orig = min(fmax_capacity, thermal_cap);
-	cluster->pre_smart_freq_capacity = thermal_cap;
+	wrq->cpu_capacity_orig = final_cap;
+	cluster->pre_smart_freq_capacity = pre_sf_cap;
 
 	if (old != wrq->cpu_capacity_orig)
-		trace_update_cpu_capacity(cpu, fmax_capacity, wrq->cpu_capacity_orig);
-
+		trace_update_cpu_capacity(cpu, final_cap, wrq->cpu_capacity_orig);
 }
 
 /*
@@ -5229,15 +5314,25 @@ static void walt_cpufreq_transition_notify(void *unused,
 
 static void walt_cpu_frequency_limits(void *unused, struct cpufreq_policy *policy)
 {
-	int cpu;
+	int cpu, peer_cpu = -1;
 
 	if (unlikely(walt_disabled))
 		return;
 
 	get_entry_instr(CPU_FREQUENCY_LIMITS);
-	cpu_cluster(policy->cpu)->max_freq = policy->max;
+	WRITE_ONCE(cpu_cluster(policy->cpu)->max_freq, policy->max);
 	for_each_cpu(cpu, policy->related_cpus)
 		update_cpu_capacity_helper(cpu);
+
+	cpufreq_cpu_predict_peer_freq(policy->cpu, 0, &peer_cpu);
+	if (peer_cpu >= 0 && peer_cpu < nr_cpu_ids) {
+		struct walt_sched_cluster *peer = cpu_cluster(peer_cpu);
+
+		if (peer && peer != cpu_cluster(policy->cpu)) {
+			for_each_cpu(cpu, &peer->cpus)
+				update_cpu_capacity_helper(cpu);
+		}
+	}
 	update_instruction_data(CPU_FREQUENCY_LIMITS);
 }
 

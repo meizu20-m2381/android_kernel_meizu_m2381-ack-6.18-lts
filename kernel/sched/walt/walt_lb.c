@@ -971,11 +971,18 @@ static void walt_newidle_balance(struct rq *this_rq,
 		 *   Big should help small ONLY is mifit is present.
 		 *   Same capacity cpus should help each other
 		 */
-		if (!enough_idle &&
-			(capacity_orig_of(this_cpu) < capacity_orig_of(busy_cpu) ||
-			(capacity_orig_of(this_cpu) > capacity_orig_of(busy_cpu) &&
-			 !has_misfit)))
-			continue;
+		if (!enough_idle) {
+			bool allow_prime_to_mid =
+				(wrq->cluster->id > 0 &&
+				 src_cluster_id == num_sched_clusters - 1 &&
+				 cpu_rq(busy_cpu)->cfs.h_nr_runnable >= 2);
+
+			if ((capacity_orig_of(this_cpu) < capacity_orig_of(busy_cpu) &&
+			     !allow_prime_to_mid) ||
+			    (capacity_orig_of(this_cpu) > capacity_orig_of(busy_cpu) &&
+			     !has_misfit))
+				continue;
+		}
 
 		/* if helping farthest cluster,  kick a middle */
 		if (num_sched_clusters > 2 &&
