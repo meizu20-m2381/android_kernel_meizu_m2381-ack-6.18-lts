@@ -366,6 +366,7 @@ static void walt_find_best_target(struct sched_domain *sd,
 	int packing_cpu, cpu;
 	unsigned int search_sibling_cluster = 0;
 	bool visited_clusters[MAX_CLUSTERS] = {[0 ... (MAX_CLUSTERS-1)] = false};
+	bool on_max_mvp = (per_task_boost(p) == TASK_BOOST_ON_MAX);
 
 	/* Find start CPU based on boost value */
 	start_cpu = fbt_env->start_cpu;
@@ -379,7 +380,7 @@ static void walt_find_best_target(struct sched_domain *sd,
 		most_spare_wake_cap = LONG_MIN;
 	}
 
-	if (fbt_env->strict_max) {
+	if (fbt_env->strict_max || on_max_mvp) {
 		stop_index = 0;
 		most_spare_wake_cap = LONG_MIN;
 	}
@@ -442,6 +443,9 @@ retry:
 			fbt_env->prs[i] = wrq->prev_runnable_sum + wrq->grp_time.prev_runnable_sum;
 
 			if (walt_should_reject_fbt_cpu(wrq, p, i, order_index, fbt_env))
+				continue;
+
+			if (on_max_mvp && cluster == 0 && rt_task(cpu_rq(i)->curr))
 				continue;
 
 			/*
@@ -1452,7 +1456,7 @@ int walt_get_mvp_task_prio(struct task_struct *p)
 	if (walt_procfs_low_latency_task(p))
 		return WALT_LL_MVP;
 
-	if (per_task_boost(p) == TASK_BOOST_STRICT_MAX)
+	if (per_task_boost(p) >= TASK_BOOST_ON_MAX)
 		return WALT_TASK_BOOST_MVP;
 
 	if (walt_binder_low_latency_task(p))
