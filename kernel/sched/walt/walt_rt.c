@@ -278,7 +278,7 @@ static void walt_select_task_rq_rt(void *unused, struct task_struct *task, int c
 		struct walt_task_struct *wts_curr =
 			(struct walt_task_struct *)android_task_vendor_data(current);
 
-		if (wts_curr->demand_scaled >= 50) {
+		if (wts_curr->demand_scaled >= 50 && wts->demand_scaled >= 50) {
 			u64 now = walt_sched_clock();
 
 			wts_curr->sync_wake_ts = now;
