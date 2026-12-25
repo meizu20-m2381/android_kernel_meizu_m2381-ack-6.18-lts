@@ -260,6 +260,16 @@ static inline bool _walt_can_migrate_task(struct task_struct *p, int dst_cpu,
 	if (pipeline_in_progress() && walt_pipeline_low_latency_task(p))
 		return false;
 
+	if (unlikely(wts->sync_handoff_enq_ts)) {
+		u64 sync_ns = (u64)READ_ONCE(sysctl_sched_sync_handoff_us) * NSEC_PER_USEC;
+		u64 now = walt_sched_clock();
+
+		if (sync_ns && now >= wts->sync_handoff_enq_ts &&
+		    (now - wts->sync_handoff_enq_ts) < sync_ns)
+			return false;
+		wts->sync_handoff_enq_ts = 0;
+	}
+
 	if (to_lower) {
 		if (wts->iowaited && (wts->demand_scaled < MIN_UTIL_FOR_STORAGE_BALANCING))
 			return false;

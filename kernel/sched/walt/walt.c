@@ -5970,6 +5970,31 @@ static void android_rvh_schedule(void *unused, struct task_struct *prev,
 		wrq->mvp_arrival_time = 0;
 
 	if (likely(prev != next)) {
+		struct walt_task_struct *next_wts =
+			(struct walt_task_struct *)android_task_vendor_data(next);
+
+		if (unlikely(wts->sync_wake_ts)) {
+			u64 sync_ns = (u64)READ_ONCE(sysctl_sched_sync_handoff_us) * NSEC_PER_USEC;
+			u64 now = walt_sched_clock();
+
+			if (!task_is_runnable(prev) && sync_ns &&
+			    now >= wts->sync_wake_ts &&
+			    (now - wts->sync_wake_ts) <= sync_ns) {
+				if (wts->sync_partner_pid == wts->sync_wake_pid) {
+					wts->sync_handoff_score =
+						min_t(u8, wts->sync_handoff_score + 2, 16);
+				} else {
+					wts->sync_partner_pid = wts->sync_wake_pid;
+					wts->sync_handoff_score = 2;
+				}
+			} else if (wts->sync_handoff_score > 0) {
+				wts->sync_handoff_score--;
+			}
+			wts->sync_wake_ts = 0;
+		}
+		if (unlikely(next_wts->sync_handoff_enq_ts))
+			next_wts->sync_handoff_enq_ts = 0;
+
 		if (!task_on_scx(prev)) {
 			if (!task_is_runnable(prev))
 				wts->last_sleep_ts = wallclock;

@@ -1217,6 +1217,30 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 	if (sync && (need_idle || (is_rtg && curr_is_rtg)))
 		sync = 0;
 
+	if (READ_ONCE(sysctl_sched_sync_handoff_us) && curr_is_rtg && current != p) {
+		struct walt_task_struct *wts_curr =
+			(struct walt_task_struct *)android_task_vendor_data(current);
+
+		if (wts_curr->demand_scaled >= 50) {
+			u64 now = walt_sched_clock();
+
+			wts_curr->sync_wake_ts = now;
+			wts_curr->sync_wake_pid = p->pid;
+
+			if (wts_curr->sync_handoff_score >= 6 &&
+			    wts_curr->sync_partner_pid == p->pid &&
+			    cpu_rq(cpu)->nr_running <= 1 &&
+			    !cpu_halted(cpu) &&
+			    bias_to_this_cpu(p, cpu, start_cpu) &&
+			    cpu_cluster(cpu)->sibling_cluster == -1) {
+				wts->sync_handoff_enq_ts = now;
+				best_energy_cpu = cpu;
+				fbt_env.fastpath = SYNC_WAKEUP;
+				goto unlock;
+			}
+		}
+	}
+
 	if (sysctl_sched_sync_hint_enable && sync
 	    && bias_to_this_cpu(p, cpu, start_cpu) && !cpu_halted(cpu)) {
 		if (cpu_cluster(cpu)->sibling_cluster == -1) {

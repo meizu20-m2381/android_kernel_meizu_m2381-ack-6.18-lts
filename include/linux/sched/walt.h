@@ -181,6 +181,13 @@ struct walt_task_struct {
 	 *              when misfit was first detected under smart_freq limiting.
 	 */
 	u64				sf_misfit_time;
+
+	/* Adaptive sync handoff learner (RTG hot tasks) */
+	u64				sync_wake_ts;
+	u64				sync_handoff_enq_ts;
+	pid_t				sync_wake_pid;
+	pid_t				sync_partner_pid;
+	u8				sync_handoff_score;
 };
 
 #define wts_to_ts(wts) ({ \

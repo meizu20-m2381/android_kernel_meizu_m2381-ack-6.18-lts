@@ -89,6 +89,7 @@ unsigned int sysctl_sched_many_wakeup_threshold;
 const int sched_user_hint_max = 1000;
 unsigned int sysctl_walt_rtg_cfs_boost_prio; /* disabled by default */
 unsigned int sysctl_sched_sync_hint_enable;
+unsigned int sysctl_sched_sync_handoff_us = 50;
 unsigned int sysctl_panic_on_walt_bug;
 unsigned int sysctl_sched_suppress_region2;
 unsigned int sysctl_sched_skip_sp_newly_idle_lb;
@@ -2028,6 +2029,15 @@ static struct ctl_table walt_table[] = {
 		.proc_handler   = proc_dointvec_minmax,
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= SYSCTL_ONE,
+	},
+	{
+		.procname	= "sched_sync_handoff_us",
+		.data		= &sysctl_sched_sync_handoff_us,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= &one_thousand,
 	},
 	{
 		.procname       = "sched_suppress_region2",
