@@ -106,7 +106,7 @@ unsigned int sysctl_sched_coupled_eas = 1;
 unsigned int sysctl_sched_sf_cap_busy_enter_pct[MAX_CLUSTERS] = { [0 ... MAX_CLUSTERS - 1] = 40 };
 unsigned int sysctl_sched_sf_cap_busy_exit_pct[MAX_CLUSTERS] = { [0 ... MAX_CLUSTERS - 1] = 30 };
 unsigned int sysctl_sched_freq_cap_floor_little = 1;
-unsigned int sysctl_sched_freq_cap_boost_pct = 20;
+unsigned int sysctl_sched_freq_cap_boost_pct = 0;
 unsigned int sysctl_sched_freq_cap_boost_stop_pct = 60;
 unsigned int sysctl_sched_heavy_nr;
 unsigned int sysctl_max_freq_partial_halt;

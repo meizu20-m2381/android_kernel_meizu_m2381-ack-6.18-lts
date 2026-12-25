@@ -4555,7 +4555,7 @@ static inline void irq_work_restrict_to_mig_clusters(cpumask_t *lock_cpus)
 
 static DEFINE_PER_CPU(bool, sf_cap_busy_active);
 
-static unsigned int walt_cpu_wall_busy_pct_lockless(int cpu)
+unsigned int walt_cpu_wall_busy_pct_lockless(int cpu)
 {
 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu);
 	struct walt_sched_cluster *cluster = cpu_cluster(cpu);

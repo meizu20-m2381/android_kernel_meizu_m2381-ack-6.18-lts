@@ -53,7 +53,7 @@ void walt_config(void)
 	sched_load_granule = DEFAULT_SCHED_RAVG_WINDOW / NUM_LOAD_INDICES;
 	sysctl_sched_coloc_busy_hyst_enable_cpus = 112;
 	sysctl_sched_util_busy_hyst_enable_cpus = 255;
-	sysctl_sched_coloc_busy_hyst_max_ms = 5000;
+	sysctl_sched_coloc_busy_hyst_max_ms = 0;
 	sched_ravg_window = DEFAULT_SCHED_RAVG_WINDOW;
 	sysctl_input_boost_ms = 40;
 	sysctl_sched_min_task_util_for_boost = 51;

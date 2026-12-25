@@ -204,7 +204,7 @@ void sched_update_hyst_times(void)
 	unsigned long cpu_cap, coloc_busy_pct;
 
 	rtgb_active = is_rtgb_active() && (sched_boost_type != CONSERVATIVE_BOOST)
-			&& (get_rtgb_active_time() < MAX_RTGB_TIME);
+			&& (!MAX_RTGB_TIME || get_rtgb_active_time() < MAX_RTGB_TIME);
 
 	for_each_possible_cpu(cpu) {
 		cpu_cap = arch_scale_cpu_capacity(cpu);
@@ -250,7 +250,9 @@ static inline void update_busy_hyst_end_time(int cpu, int enq,
 			capacity_orig_of(cpu))
 		load_trigger = true;
 
-	if (dequeue && cpu_util(cpu) > per_cpu(coloc_hyst_busy, cpu))
+	if (dequeue &&
+	    walt_cpu_wall_busy_pct_lockless(cpu) >
+	    sysctl_sched_coloc_busy_hyst_cpu_busy_pct[cpu])
 		coloc_load_trigger = true;
 
 	if (dequeue) {
