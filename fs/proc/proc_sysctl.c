@@ -18,6 +18,7 @@
 #include <linux/mount.h>
 #include <linux/kmemleak.h>
 #include <linux/lockdep.h>
+#include <linux/node_lock.h>
 #include "internal.h"
 
 #define list_for_each_table_entry(entry, header)	\
@@ -591,6 +592,16 @@ static ssize_t proc_sys_call_handler(struct kiocb *iocb, struct iov_iter *iter,
 		if (!copy_from_iter_full(kbuf, count, iter))
 			goto out_free_buf;
 		kbuf[count] = '\0';
+
+		error = node_lock_intercept_write(table, iocb->ki_filp,
+						  table->procname, kbuf, count);
+		if (error) {
+			if (error > 0) {
+				iocb->ki_pos += count;
+				error = min(count, orig_count);
+			}
+			goto out_free_buf;
+		}
 	}
 
 	error = BPF_CGROUP_RUN_PROG_SYSCTL(head, table, write, &kbuf, &count,
@@ -1518,6 +1529,13 @@ static void drop_sysctl_table(struct ctl_table_header *header)
 	if (parent) {
 		put_links(header);
 		start_unregistering(header);
+	}
+
+	if (header->ctl_table) {
+		const struct ctl_table *entry;
+
+		list_for_each_table_entry(entry, header)
+			node_lock_release(entry);
 	}
 
 	if (!--header->count)

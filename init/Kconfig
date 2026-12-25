@@ -2258,3 +2258,13 @@ config ARCH_HAS_SYSCALL_WRAPPER
 source "init/Kconfig.gki"
 
 source "kernel/sched/walt/Kconfig"
+
+config NODE_LOCK
+	bool "Runtime write lock for sysctl and kernfs nodes"
+	default n
+	help
+	  Allow CAP_SYS_ADMIN processes to lock individual /proc/sys/*,
+	  /sys/*, and cgroupfs (kernfs) nodes against subsequent writes
+	  using the "__LOCK__" / "__UNLOCK__" control protocol, while
+	  leaving read paths untouched and exposing locked paths via
+	  /proc/node_lock.

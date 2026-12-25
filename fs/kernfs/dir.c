@@ -15,6 +15,7 @@
 #include <linux/security.h>
 #include <linux/hash.h>
 
+#include <linux/node_lock.h>
 #include "kernfs-internal.h"
 
 /*
@@ -597,6 +598,7 @@ void kernfs_put(struct kernfs_node *kn)
 	idr_remove(&root->ino_idr, (u32)kernfs_ino(kn));
 	spin_unlock(&root->kernfs_idr_lock);
 
+	node_lock_release(kn);
 	call_rcu(&kn->rcu, kernfs_free_rcu);
 
 	kn = parent;

@@ -16,6 +16,7 @@
 #include <linux/fsnotify.h>
 #include <linux/uio.h>
 
+#include <linux/node_lock.h>
 #include "kernfs-internal.h"
 
 struct kernfs_open_node {
@@ -348,10 +349,16 @@ static ssize_t kernfs_fop_write_iter(struct kiocb *iocb, struct iov_iter *iter)
 	}
 
 	ops = kernfs_ops(of->kn);
-	if (ops->write)
-		len = ops->write(of, buf, len, iocb->ki_pos);
-	else
+	if (ops->write) {
+		int lock_ret = node_lock_intercept_write(of->kn, iocb->ki_filp,
+							 NULL, buf, len);
+		if (lock_ret < 0)
+			len = lock_ret;
+		else if (!lock_ret)
+			len = ops->write(of, buf, len, iocb->ki_pos);
+	} else {
 		len = -EINVAL;
+	}
 
 	kernfs_put_active_of(of);
 	mutex_unlock(&of->mutex);
