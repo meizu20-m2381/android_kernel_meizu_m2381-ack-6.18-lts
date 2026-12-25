@@ -1107,6 +1107,7 @@ static int spi_geni_probe(struct platform_device *pdev)
 	spi->can_dma = geni_can_dma;
 	spi->dma_map_dev = dev->parent;
 	spi->auto_runtime_pm = true;
+	spi->rt = true;
 	spi->handle_err = spi_geni_handle_err;
 	spi->use_gpio_descriptors = true;
 
