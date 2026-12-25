@@ -5,7 +5,7 @@
  *
  * Build environment for the vendored upstream LZ4 sources.
  *
- * upstream/ contains the LZ4 v1.11.1 release sources. The three
+ * upstream/ contains the LZ4 v1.12.0 release sources. The three
  * codec entry point files include this header before including the codec.
  */
 
