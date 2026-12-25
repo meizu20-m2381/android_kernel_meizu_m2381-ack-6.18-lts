@@ -272,6 +272,33 @@ static void walt_select_task_rq_rt(void *unused, struct task_struct *task, int c
 	this_cpu_rq = cpu_rq(this_cpu);
 	wts = (struct walt_task_struct *)android_task_vendor_data(task);
 
+	if (READ_ONCE(sysctl_sched_sync_handoff_us) &&
+	    READ_ONCE(sysctl_sched_sync_handoff_rt) &&
+	    !in_interrupt() && current != task) {
+		struct walt_task_struct *wts_curr =
+			(struct walt_task_struct *)android_task_vendor_data(current);
+
+		if (wts_curr->demand_scaled >= 50) {
+			u64 now = walt_sched_clock();
+
+			wts_curr->sync_wake_ts = now;
+			wts_curr->sync_wake_pid = task->pid;
+
+			if (wts_curr->sync_handoff_score >= 6 &&
+			    wts_curr->sync_partner_pid == task->pid &&
+			    cpu_active(this_cpu) && !cpu_halted(this_cpu) &&
+			    cpumask_test_cpu(this_cpu, task->cpus_ptr) &&
+			    cpumask_test_cpu(this_cpu, &wts->reduce_mask) &&
+			    walt_rt_task_fits_capacity(task, this_cpu) &&
+			    this_cpu_rq->rt.rt_nr_running <= 1 &&
+			    walt_should_honor_rt_sync(this_cpu_rq, task, true)) {
+				fastpath = SYNC_WAKEUP;
+				*new_cpu = this_cpu;
+				goto out;
+			}
+		}
+	}
+
 	/*
 	 * Respect the sync flag as long as the task can run on this CPU.
 	 */

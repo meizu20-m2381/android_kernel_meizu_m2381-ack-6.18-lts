@@ -1217,7 +1217,7 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 	if (sync && (need_idle || (is_rtg && curr_is_rtg)))
 		sync = 0;
 
-	if (READ_ONCE(sysctl_sched_sync_handoff_us) && curr_is_rtg && current != p) {
+	if (READ_ONCE(sysctl_sched_sync_handoff_us) && !in_interrupt() && current != p) {
 		struct walt_task_struct *wts_curr =
 			(struct walt_task_struct *)android_task_vendor_data(current);
 
@@ -1231,12 +1231,23 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 			    wts_curr->sync_partner_pid == p->pid &&
 			    cpu_rq(cpu)->nr_running <= 1 &&
 			    !cpu_halted(cpu) &&
-			    bias_to_this_cpu(p, cpu, start_cpu) &&
 			    cpu_cluster(cpu)->sibling_cluster == -1) {
-				wts->sync_handoff_enq_ts = now;
-				best_energy_cpu = cpu;
-				fbt_env.fastpath = SYNC_WAKEUP;
-				goto unlock;
+				bool cpu_ok = bias_to_this_cpu(p, cpu, start_cpu);
+
+				if (!cpu_ok &&
+				    cpumask_test_cpu(cpu, p->cpus_ptr) &&
+				    cpu_active(cpu) &&
+				    cpu_cluster(cpu)->id > 0 &&
+				    cpumask_test_cpu(start_cpu, &cpu_array[0][num_sched_clusters - 1]) &&
+				    per_cpu(walt_rq, start_cpu).num_mvp_tasks > 0)
+					cpu_ok = true;
+
+				if (cpu_ok) {
+					wts->sync_handoff_enq_ts = now;
+					best_energy_cpu = cpu;
+					fbt_env.fastpath = SYNC_WAKEUP;
+					goto unlock;
+				}
 			}
 		}
 	}
