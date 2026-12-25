@@ -547,7 +547,14 @@ static int qcom_smmu_def_domain_type(struct device *dev)
 	const struct of_device_id *match =
 		of_match_device(qcom_smmu_client_of_match, dev);
 
-	return match ? IOMMU_DOMAIN_IDENTITY : 0;
+	if (match)
+		return IOMMU_DOMAIN_IDENTITY;
+
+	if (dev->of_node &&
+	    of_property_match_string(dev->of_node, "qcom,iommu-dma", "fastmap") >= 0)
+		return IOMMU_DOMAIN_DMA_FQ;
+
+	return 0;
 }
 
 static int qcom_sdm845_smmu500_reset(struct arm_smmu_device *smmu)
@@ -719,6 +726,7 @@ static const struct arm_smmu_impl kalama_smmu_impl = {
 	.init_context = kalama_smmu_init_context,
 	.cfg_probe = kalama_smmu_cfg_probe,
 	.reset = kalama_smmu_reset,
+	.def_domain_type = qcom_smmu_def_domain_type,
 };
 
 static void kalama_adreno_write_sctlr(struct arm_smmu_device *smmu, int idx, u32 reg)
