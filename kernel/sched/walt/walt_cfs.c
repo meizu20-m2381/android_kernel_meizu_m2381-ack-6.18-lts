@@ -1837,6 +1837,31 @@ static void walt_cfs_check_preempt_wakeup_fair(void *unused, struct rq *rq, stru
 	return;
 preempt:
 	*preempt = true;
+	if (num_sched_clusters > 2 &&
+	    is_max_possible_cluster_cpu(cpu_of(rq)) &&
+	    wts_p->mvp_prio >= WALT_TASK_BOOST_MVP &&
+	    walt_fair_task(c) &&
+	    wts_c->mvp_prio < WALT_TASK_BOOST_MVP) {
+		int cpu, idle_mid = -1;
+		const struct cpumask *mid_cpus = &sched_cluster[num_sched_clusters - 2]->cpus;
+
+		for_each_cpu(cpu, mid_cpus) {
+			if (cpu == smp_processor_id() || !cpu_active(cpu) ||
+			    cpu_halted(cpu) || is_reserved(cpu) ||
+			    !available_idle_cpu(cpu) || !cpumask_test_cpu(cpu, c->cpus_ptr))
+				continue;
+			if (is_mid_a715_cpu(cpu)) {
+				idle_mid = cpu;
+				break;
+			}
+			if (idle_mid == -1)
+				idle_mid = cpu;
+		}
+		if (idle_mid != -1) {
+			wts_c->sync_handoff_enq_ts = 0;
+			walt_kick_cpu(idle_mid);
+		}
+	}
 	trace_walt_cfs_mvp_wakeup_preempt(p, wts_p, walt_cfs_mvp_task_limit(p));
 	update_instruction_data(CHECK_PREEMPT_WAKEUP_FAIR);
 }

@@ -564,6 +564,7 @@ static int walt_lb_find_busiest_from_higher_cap_cpu(int dst_cpu, const cpumask_t
 	int total_cpus = 0;
 	struct walt_rq *wrq;
 	bool asymcap_boost = ASYMCAP_BOOST(dst_cpu);
+	bool allow_prime_to_mid = false;
 
 	if (cpu_partial_halted(dst_cpu))
 		return -1;
@@ -595,22 +596,29 @@ static int walt_lb_find_busiest_from_higher_cap_cpu(int dst_cpu, const cpumask_t
 		 * overutilized but for rotation, we have to
 		 * spread out.
 		 */
-		if (!walt_rotation_enabled && !cpu_overutilized(i) &&
-			!asymcap_boost)
-			continue;
+		{
+			bool prime_to_mid = (cpu_cluster(dst_cpu)->id > 0 &&
+					     is_max_possible_cluster_cpu(i));
 
-		if (util < busiest_util)
-			continue;
+			if (!walt_rotation_enabled && !cpu_overutilized(i) &&
+			    !asymcap_boost && !prime_to_mid)
+				continue;
 
-		busiest_util = util;
-		busiest_cpu = i;
+			if (util < busiest_util)
+				continue;
+
+			busiest_util = util;
+			busiest_cpu = i;
+			if (prime_to_mid)
+				allow_prime_to_mid = true;
+		}
 	}
 
 	/*
 	 * Don't allow migrating to lower cluster unless this high
 	 * capacity cluster is sufficiently loaded.
 	 */
-	if (!walt_rotation_enabled && !asymcap_boost) {
+	if (!walt_rotation_enabled && !asymcap_boost && !allow_prime_to_mid) {
 		if (total_nr <= total_cpus || total_util * 1280 < total_capacity * 1024)
 			busiest_cpu = -1;
 	}
@@ -949,11 +957,18 @@ static void walt_newidle_balance(struct rq *this_rq,
 	if (walt_balance_rt(this_rq) || this_rq->nr_running)
 		goto rt_pulled;
 
-	if (!force_overload && !READ_ONCE(this_rq->rd->overloaded))
-		goto repin;
+	{
+		bool prime_queued = (num_sched_clusters > 2 &&
+				     wrq->cluster->id > 0 &&
+				     !is_max_possible_cluster_cpu(this_cpu) &&
+				     cpu_rq(cpumask_first(&sched_cluster[num_sched_clusters - 1]->cpus))->cfs.h_nr_runnable >= 2);
 
-	if (atomic_read(&this_rq->nr_iowait) && !enough_idle)
-		goto repin;
+		if (!force_overload && !READ_ONCE(this_rq->rd->overloaded) && !prime_queued)
+			goto repin;
+
+		if (atomic_read(&this_rq->nr_iowait) && !enough_idle && !prime_queued)
+			goto repin;
+	}
 
 	help_min_cap = should_help_min_cap(this_cpu);
 	raw_spin_unlock(&this_rq->__lock);
@@ -1154,7 +1169,8 @@ static void walt_nohz_balancer_kick(void *unused, struct rq *rq,
 	 * tick path migration takes care of misfit task.
 	 * so we have to check for nr_running >= 2 here.
 	 */
-	if (rq->nr_running >= 2 && cpu_overutilized(rq->cpu)) {
+	if ((rq->nr_running >= 2 && cpu_overutilized(rq->cpu)) ||
+	    (is_max_possible_cluster_cpu(rq->cpu) && rq->cfs.h_nr_runnable >= 2)) {
 		*flags = NOHZ_KICK_MASK;
 		trace_walt_nohz_balance_kick(rq);
 	}
