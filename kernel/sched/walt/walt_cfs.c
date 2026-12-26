@@ -291,7 +291,9 @@ static inline bool walt_should_reject_fbt_cpu(struct walt_rq *wrq, struct task_s
 	 * This CPU is the target of an active migration that's
 	 * yet to complete. Avoid placing another task on it.
 	 */
-	if (is_reserved(cpu))
+	if (is_reserved(cpu) &&
+	    per_task_boost(p) != TASK_BOOST_ON_MAX &&
+	    per_task_boost(p) != TASK_BOOST_STRICT_MAX)
 		return true;
 
 	if (sched_cpu_high_irqload(cpu))
@@ -300,8 +302,18 @@ static inline bool walt_should_reject_fbt_cpu(struct walt_rq *wrq, struct task_s
 	if (fbt_env->skip_cpu == cpu)
 		return true;
 
-	if (wrq->num_mvp_tasks > 0 && per_task_boost(p) != TASK_BOOST_STRICT_MAX)
-		return true;
+	if (wrq->num_mvp_tasks > 0 && per_task_boost(p) != TASK_BOOST_STRICT_MAX) {
+		if (per_task_boost(p) == TASK_BOOST_ON_MAX) {
+			struct task_struct *curr = READ_ONCE(cpu_rq(cpu)->curr);
+			struct walt_task_struct *curr_wts = curr ?
+				(struct walt_task_struct *)android_task_vendor_data(curr) : NULL;
+
+			if (curr_wts && READ_ONCE(curr_wts->mvp_prio) >= WALT_TASK_BOOST_MVP)
+				return true;
+		} else {
+			return true;
+		}
+	}
 
 	return false;
 }
@@ -325,7 +337,9 @@ bool select_prev_cpu_fastpath(int prev_cpu, int start_cpu, int order_index,
 	if (cpu_halted(prev_cpu))
 		return false;
 
-	if (is_reserved(prev_cpu))
+	if (is_reserved(prev_cpu) &&
+	    per_task_boost(p) != TASK_BOOST_ON_MAX &&
+	    per_task_boost(p) != TASK_BOOST_STRICT_MAX)
 		return false;
 
 	valid_part_haltable_prev_cpu = cpumask_test_cpu(prev_cpu, &part_haltable_cpus) &&
