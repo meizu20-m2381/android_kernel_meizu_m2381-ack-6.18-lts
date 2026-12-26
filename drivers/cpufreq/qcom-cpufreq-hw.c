@@ -6,6 +6,7 @@
 #include <linux/bitfield.h>
 #include <linux/clk-provider.h>
 #include <linux/cpufreq.h>
+#include <linux/hrtimer.h>
 #include <linux/init.h>
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
@@ -59,6 +60,8 @@ struct qcom_cpufreq_data {
 	int throttle_irq;
 	char irq_name[15];
 	bool cancel_throttle;
+	u8 throttle_poll_cnt;
+	struct hrtimer throttle_timer;
 	struct delayed_work throttle_work;
 	struct cpufreq_policy *policy;
 	struct clk_hw cpu_clk;
@@ -507,9 +510,6 @@ static void qcom_lmh_dcvs_notify(struct qcom_cpufreq_data *data)
 
 	throttled_freq = freq_hz / HZ_PER_KHZ;
 
-	/* Update HW pressure (the boost frequencies are accepted) */
-	arch_update_hw_pressure(policy->related_cpus, throttled_freq);
-
 	/*
 	 * In the unlikely case policy is unregistered do not enable
 	 * polling or h/w interrupt
@@ -520,17 +520,51 @@ static void qcom_lmh_dcvs_notify(struct qcom_cpufreq_data *data)
 
 	/*
 	 * If h/w throttled frequency is higher than what cpufreq has requested
-	 * for, then stop polling and switch back to interrupt mechanism.
+	 * for, clear any stale HW pressure before stopping polling and switching
+	 * back to the interrupt mechanism.
 	 */
 	if (throttled_freq >= (qcom_cpufreq_hw_get_real_freq(policy) ?:
-			       qcom_cpufreq_get_freq(policy)))
+			       qcom_cpufreq_get_freq(policy))) {
+		data->throttle_poll_cnt = 0;
+		arch_update_hw_pressure(policy->related_cpus,
+					policy->cpuinfo.max_freq);
 		enable_irq(data->throttle_irq);
-	else
-		mod_delayed_work(system_highpri_wq, &data->throttle_work,
-				 msecs_to_jiffies(10));
+	} else {
+		/*
+		 * Debounce sub-ms current/droop glitches: defer reporting
+		 * hw_pressure on the initial IRQ hit and re-check with
+		 * exponential hrtimer backoff (1 -> 2 -> 4 ms) before
+		 * falling back to deferrable 12 ms polling for sustained
+		 * thermal throttling.
+		 */
+		if (data->throttle_poll_cnt > 0)
+			arch_update_hw_pressure(policy->related_cpus, throttled_freq);
+
+		if (data->throttle_poll_cnt < 3) {
+			ktime_t delay = ms_to_ktime(1U << data->throttle_poll_cnt);
+
+			data->throttle_poll_cnt++;
+			hrtimer_start(&data->throttle_timer, delay,
+				      HRTIMER_MODE_REL);
+		} else {
+			mod_delayed_work(system_highpri_wq, &data->throttle_work,
+					 msecs_to_jiffies(12));
+		}
+	}
 
 out:
 	mutex_unlock(&data->throttle_lock);
+}
+
+static enum hrtimer_restart qcom_lmh_dcvs_timer(struct hrtimer *timer)
+{
+	struct qcom_cpufreq_data *data =
+		container_of(timer, struct qcom_cpufreq_data, throttle_timer);
+
+	if (!READ_ONCE(data->cancel_throttle))
+		mod_delayed_work(system_highpri_wq, &data->throttle_work, 0);
+
+	return HRTIMER_NORESTART;
 }
 
 static void qcom_lmh_dcvs_poll(struct work_struct *work)
@@ -547,7 +581,7 @@ static irqreturn_t qcom_lmh_dcvs_handle_irq(int irq, void *data)
 
 	/* Disable interrupt and enable polling */
 	disable_irq_nosync(c_data->throttle_irq);
-	schedule_delayed_work(&c_data->throttle_work, 0);
+	mod_delayed_work(system_highpri_wq, &c_data->throttle_work, 0);
 
 	if (qcom_cpufreq.soc_data->reg_intr_clr)
 		writel_relaxed(GT_IRQ_STATUS,
@@ -601,8 +635,11 @@ static int qcom_cpufreq_hw_lmh_init(struct cpufreq_policy *policy, int index)
 		return data->throttle_irq;
 
 	data->cancel_throttle = false;
+	data->throttle_poll_cnt = 0;
 
 	mutex_init(&data->throttle_lock);
+	hrtimer_setup(&data->throttle_timer, qcom_lmh_dcvs_timer,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	INIT_DEFERRABLE_WORK(&data->throttle_work, qcom_lmh_dcvs_poll);
 
 	snprintf(data->irq_name, sizeof(data->irq_name), "dcvsh-irq-%u", policy->cpu);
@@ -631,7 +668,8 @@ static int qcom_cpufreq_hw_cpu_online(struct cpufreq_policy *policy)
 		return 0;
 
 	mutex_lock(&data->throttle_lock);
-	data->cancel_throttle = false;
+	WRITE_ONCE(data->cancel_throttle, false);
+	data->throttle_poll_cnt = 0;
 	mutex_unlock(&data->throttle_lock);
 
 	ret = irq_set_affinity_and_hint(data->throttle_irq, policy->cpus);
@@ -650,9 +688,11 @@ static int qcom_cpufreq_hw_cpu_offline(struct cpufreq_policy *policy)
 		return 0;
 
 	mutex_lock(&data->throttle_lock);
-	data->cancel_throttle = true;
+	WRITE_ONCE(data->cancel_throttle, true);
+	data->throttle_poll_cnt = 0;
 	mutex_unlock(&data->throttle_lock);
 
+	hrtimer_cancel(&data->throttle_timer);
 	cancel_delayed_work_sync(&data->throttle_work);
 	irq_set_affinity_and_hint(data->throttle_irq, NULL);
 	disable_irq_nosync(data->throttle_irq);
