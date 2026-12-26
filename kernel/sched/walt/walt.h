@@ -573,7 +573,8 @@ extern unsigned int sysctl_sched_task_unfilter_period;
 extern unsigned int sysctl_walt_low_latency_task_threshold; /* disabled by default */
 extern unsigned int sysctl_sched_sync_hint_enable;
 extern unsigned int sysctl_sched_sync_handoff_us;
-extern unsigned int sysctl_sched_sync_handoff_rt;
+extern unsigned int sysctl_sched_rt_idle_prev_margin;
+extern unsigned int sysctl_sched_mid_prefer_util;
 extern unsigned int sysctl_sched_suppress_region2;
 extern unsigned int sysctl_sched_skip_sp_newly_idle_lb;
 extern unsigned int sysctl_sched_asymcap_boost;

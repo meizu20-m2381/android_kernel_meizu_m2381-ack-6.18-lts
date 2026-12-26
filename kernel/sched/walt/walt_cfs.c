@@ -318,6 +318,32 @@ static inline bool walt_should_reject_fbt_cpu(struct walt_rq *wrq, struct task_s
 	return false;
 }
 
+static inline bool is_mid_a715_cpu(int cpu)
+{
+	return cpu == 3 || cpu == 4;
+}
+
+static inline bool is_mid_a710_cpu(int cpu)
+{
+	return cpu == 5 || cpu == 6;
+}
+
+static inline int walt_mid_core_pref(struct task_struct *p, unsigned long task_util_val)
+{
+	unsigned int thresh = READ_ONCE(sysctl_sched_mid_prefer_util);
+	unsigned int heavy_thresh;
+
+	if (!thresh)
+		return 0;
+
+	heavy_thresh = task_in_related_thread_group(p) ? (thresh * 4 / 5) : thresh;
+	if (task_util_val >= heavy_thresh)
+		return 1;
+	if (task_util_val <= (thresh >> 1))
+		return -1;
+	return 0;
+}
+
 bool select_prev_cpu_fastpath(int prev_cpu, int start_cpu, int order_index,
 		struct task_struct *p)
 {
@@ -349,6 +375,22 @@ bool select_prev_cpu_fastpath(int prev_cpu, int start_cpu, int order_index,
 
 	if (!(valid_part_haltable_prev_cpu || valid_prev_cpu))
 		return false;
+
+	if (valid_prev_cpu && prev_wrq->cluster->id == 1 &&
+	    is_mid_a710_cpu(prev_cpu) &&
+	    !READ_ONCE(cpu_rq(prev_cpu)->rd->overloaded) &&
+	    walt_mid_core_pref(p, uclamp_task_util(p)) > 0) {
+		unsigned int prev_lat = walt_get_idle_exit_latency(cpu_rq(prev_cpu));
+		int c;
+
+		for (c = 3; c <= 4; c++) {
+			if (cpu_active(c) && !cpu_halted(c) && !is_reserved(c) &&
+			    cpumask_test_cpu(c, p->cpus_ptr) &&
+			    available_idle_cpu(c) &&
+			    walt_get_idle_exit_latency(cpu_rq(c)) <= prev_lat)
+				return false;
+		}
+	}
 
 	return true;
 }
@@ -529,12 +571,29 @@ retry:
 					continue;
 
 				new_util_cuml = cpu_util_cum(i);
-				if (min_exit_latency == idle_exit_latency &&
-					(best_idle_cpu_cluster == prev_cpu ||
-					(i != prev_cpu &&
-					new_util_cuml > best_idle_cuml_util)))
-					continue;
+				if (min_exit_latency == idle_exit_latency) {
+					int mid_pref = (cluster_id == 1) ?
+						walt_mid_core_pref(p, min_task_util) : 0;
 
+					if (mid_pref && best_idle_cpu_cluster != -1) {
+						bool cur_pref = (mid_pref > 0) ?
+							is_mid_a715_cpu(i) : is_mid_a710_cpu(i);
+						bool best_pref = (mid_pref > 0) ?
+							is_mid_a715_cpu(best_idle_cpu_cluster) :
+							is_mid_a710_cpu(best_idle_cpu_cluster);
+
+						if (best_pref && !cur_pref)
+							continue;
+						if (!best_pref && cur_pref)
+							goto select_idle_cpu;
+					}
+					if (best_idle_cpu_cluster == prev_cpu ||
+					    (i != prev_cpu &&
+					     new_util_cuml > best_idle_cuml_util))
+						continue;
+				}
+
+select_idle_cpu:
 				min_exit_latency = idle_exit_latency;
 				best_idle_cuml_util = new_util_cuml;
 				best_idle_cpu_cluster = i;

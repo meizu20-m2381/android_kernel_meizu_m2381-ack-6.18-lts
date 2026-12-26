@@ -108,6 +108,8 @@ static void walt_rt_energy_aware_wake_cpu(struct task_struct *task, struct cpuma
 	int order_index = (boost_on_big && num_sched_clusters > 1) ? 1 : 0;
 	int end_index = 0;
 	bool best_cpu_lt = true;
+	int prev_cpu = task_cpu(task);
+	unsigned int prev_margin = READ_ONCE(sysctl_sched_rt_idle_prev_margin);
 
 	if (unlikely(walt_disabled))
 		return;
@@ -121,6 +123,11 @@ static void walt_rt_energy_aware_wake_cpu(struct task_struct *task, struct cpuma
 		end_index = 1;
 
 	for (cluster = 0; cluster < num_sched_clusters; cluster++) {
+		bool prev_idle_ok = false;
+		bool prev_lt = true;
+		unsigned long prev_util = ULONG_MAX;
+		unsigned int prev_exit_lat = UINT_MAX;
+
 		for_each_cpu_and(cpu, lowest_mask, &cpu_array[order_index][cluster]) {
 			bool lt;
 
@@ -142,6 +149,13 @@ static void walt_rt_energy_aware_wake_cpu(struct task_struct *task, struct cpuma
 
 			lt = (walt_low_latency_task(cpu_rq(cpu)->curr) ||
 				walt_nr_rtg_high_prio(cpu));
+
+			if (cpu == prev_cpu && prev_margin && available_idle_cpu(cpu)) {
+				prev_idle_ok = true;
+				prev_lt = lt;
+				prev_util = util;
+				prev_exit_lat = walt_get_idle_exit_latency(cpu_rq(cpu));
+			}
 
 			/*
 			 * When the best is suitable and the current is not,
@@ -188,6 +202,15 @@ static void walt_rt_energy_aware_wake_cpu(struct task_struct *task, struct cpuma
 			best_cpu_util = util;
 			*best_cpu = cpu;
 			best_cpu_lt = lt;
+		}
+		if (prev_idle_ok && *best_cpu != -1 && *best_cpu != prev_cpu &&
+		    !prev_lt &&
+		    prev_util <= best_cpu_util + prev_margin &&
+		    prev_exit_lat <= best_idle_exit_latency) {
+			*best_cpu = prev_cpu;
+			best_cpu_util = prev_util;
+			best_idle_exit_latency = prev_exit_lat;
+			best_cpu_lt = prev_lt;
 		}
 		if (cluster < end_index) {
 			if (*best_cpu == -1 || !available_idle_cpu(*best_cpu))
@@ -271,33 +294,6 @@ static void walt_select_task_rq_rt(void *unused, struct task_struct *task, int c
 	this_cpu = raw_smp_processor_id();
 	this_cpu_rq = cpu_rq(this_cpu);
 	wts = (struct walt_task_struct *)android_task_vendor_data(task);
-
-	if (READ_ONCE(sysctl_sched_sync_handoff_us) &&
-	    READ_ONCE(sysctl_sched_sync_handoff_rt) &&
-	    !in_interrupt() && current != task) {
-		struct walt_task_struct *wts_curr =
-			(struct walt_task_struct *)android_task_vendor_data(current);
-
-		if (wts_curr->demand_scaled >= 50 && wts->demand_scaled >= 50) {
-			u64 now = walt_sched_clock();
-
-			wts_curr->sync_wake_ts = now;
-			wts_curr->sync_wake_pid = task->pid;
-
-			if (wts_curr->sync_handoff_score >= 6 &&
-			    wts_curr->sync_partner_pid == task->pid &&
-			    cpu_active(this_cpu) && !cpu_halted(this_cpu) &&
-			    cpumask_test_cpu(this_cpu, task->cpus_ptr) &&
-			    cpumask_test_cpu(this_cpu, &wts->reduce_mask) &&
-			    walt_rt_task_fits_capacity(task, this_cpu) &&
-			    this_cpu_rq->rt.rt_nr_running <= 1 &&
-			    walt_should_honor_rt_sync(this_cpu_rq, task, true)) {
-				fastpath = SYNC_WAKEUP;
-				*new_cpu = this_cpu;
-				goto out;
-			}
-		}
-	}
 
 	/*
 	 * Respect the sync flag as long as the task can run on this CPU.
