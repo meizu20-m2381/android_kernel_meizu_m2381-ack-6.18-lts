@@ -17,6 +17,7 @@
 
 #include <asm/byteorder.h>
 #include <linux/rwsem.h>
+#include <linux/workqueue.h>
 #include <linux/zsmalloc.h>
 
 #if IS_ENABLED(CONFIG_ZRAM_ANDROID_IOCTL)
@@ -117,6 +118,9 @@ struct zram_stats {
 	atomic64_t bd_packed_live_bytes; /* live object bytes in extents */
 	atomic64_t bd_packed_full_allocs; /* aligned 64 KiB pack allocations */
 	atomic64_t bd_packed_fallback_allocs; /* fallback short allocations */
+	atomic64_t bd_packed_defrag_moved; /* sole survivors moved back to RAM */
+	atomic64_t bd_packed_defrag_freed_pages; /* backing pages reclaimed by defrag */
+	atomic64_t bd_packed_defrag_passes; /* conservative defrag passes run */
 #endif
 };
 
@@ -164,9 +168,12 @@ struct zram {
 	bool wb_limit_enable;
 	bool compressed_wb;
 	bool packed_wb;
+	bool packed_defrag;
 	struct zram_wb_cache *wb_cache;
 	unsigned long wb_cache_bytes;
 	unsigned long bd_pack_next;
+	unsigned long bd_defrag_cursor;
+	struct delayed_work wb_defrag_work;
 	u32 wb_batch_size;
 	u64 bd_wb_limit;
 	struct block_device *bdev;

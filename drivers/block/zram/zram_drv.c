@@ -554,6 +554,37 @@ struct zram_wb_extent {
 #define ZRAM_WB_CACHE_MAX		SZ_64M
 #define ZRAM_WB_CACHE_TTL_MS		500
 
+#define ZRAM_WB_DEFRAG_SCAN		1024U
+#define ZRAM_WB_DEFRAG_MOVE		16U
+#define ZRAM_WB_DEFRAG_FREE_SHIFT	3
+#define ZRAM_WB_DEFRAG_DELAY_MS		2000U
+
+static unsigned int zram_packed_defrag_run(struct zram *zram, bool force);
+static void zram_packed_defrag_work(struct work_struct *work);
+
+static bool zram_packed_defrag_due(struct zram *zram)
+{
+	unsigned long nr_pages = zram->nr_pages;
+	unsigned long used;
+
+	if (!READ_ONCE(zram->packed_defrag) || !zram->packed_wb ||
+	    !zram->backing_dev || nr_pages <= 1)
+		return false;
+	if (atomic_read(&zram->pp_in_progress))
+		return false;
+
+	used = atomic64_read(&zram->stats.bd_count);
+	if (used >= nr_pages)
+		return true;
+	return (nr_pages - used) < (nr_pages >> ZRAM_WB_DEFRAG_FREE_SHIFT);
+}
+
+static void zram_packed_defrag_cancel(struct zram *zram)
+{
+	cancel_delayed_work_sync(&zram->wb_defrag_work);
+	WRITE_ONCE(zram->bd_defrag_cursor, 0);
+}
+
 struct zram_wb_cache_entry {
 	struct hlist_node hash;
 	struct list_head lru;
@@ -1006,6 +1037,50 @@ static ssize_t packed_wb_stat_show(struct device *dev,
 		(u64)atomic64_read(&zram->stats.bd_packed_fallback_allocs));
 }
 
+static ssize_t packed_defrag_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(zram->packed_defrag));
+}
+
+static ssize_t packed_defrag_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t len)
+{
+	struct zram *zram = dev_to_zram(dev);
+	bool val;
+
+	if (sysfs_streq(buf, "run")) {
+		guard(rwsem_read)(&zram->init_lock);
+		if (!init_done(zram) || !zram->backing_dev || !zram->packed_wb)
+			return -EINVAL;
+		zram_packed_defrag_run(zram, true);
+		return len;
+	}
+
+	if (kstrtobool(buf, &val))
+		return -EINVAL;
+
+	WRITE_ONCE(zram->packed_defrag, val);
+	if (!val)
+		cancel_delayed_work_sync(&zram->wb_defrag_work);
+	return len;
+}
+
+static ssize_t packed_defrag_stat_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+
+	guard(rwsem_read)(&zram->init_lock);
+	return sysfs_emit(buf, "%llu %llu %llu\n",
+		(u64)atomic64_read(&zram->stats.bd_packed_defrag_moved),
+		(u64)atomic64_read(&zram->stats.bd_packed_defrag_freed_pages),
+		(u64)atomic64_read(&zram->stats.bd_packed_defrag_passes));
+}
+
 static ssize_t writeback_limit_enable_store(struct device *dev,
 					    struct device_attribute *attr,
 					    const char *buf, size_t len)
@@ -1107,6 +1182,7 @@ static ssize_t writeback_batch_size_show(struct device *dev,
 
 static void reset_bdev(struct zram *zram)
 {
+	zram_packed_defrag_cancel(zram);
 	zram_wb_cache_destroy(zram);
 	zram->bd_pack_next = 1;
 	if (!zram->backing_dev)
@@ -1345,10 +1421,17 @@ static void zram_release_bdev_block(struct zram *zram, unsigned long blk_idx)
 
 static void zram_put_wb_extent(struct zram *zram, struct zram_wb_extent *extent)
 {
+	bool maybe_solo = extent->nr_pages > 1 &&
+			  refcount_read(&extent->refs) == 2;
 	unsigned int i;
 
-	if (!refcount_dec_and_test(&extent->refs))
+	if (!refcount_dec_and_test(&extent->refs)) {
+		if (maybe_solo && zram_packed_defrag_due(zram) &&
+		    !delayed_work_pending(&zram->wb_defrag_work))
+			schedule_delayed_work(&zram->wb_defrag_work,
+					      msecs_to_jiffies(ZRAM_WB_DEFRAG_DELAY_MS));
 		return;
+	}
 
 	zram_wb_cache_drop_extent(zram->wb_cache, extent);
 	atomic64_dec(&zram->stats.bd_packed_extents);
@@ -2750,6 +2833,128 @@ next:
 	return err;
 }
 
+/*
+ * Conservative background defragmentation of packed writeback extents.
+ *
+ * Moves only a sole surviving object pinning a multi-page extent back into
+ * zsmalloc (raw compressed bytes, zero recompression) so the entire extent
+ * is returned to the backing bitmap. Bounded per pass and never runs on a
+ * fault or reclaim path. Caller holds init_lock for reading.
+ */
+static unsigned int zram_packed_defrag_run(struct zram *zram, bool force)
+{
+	unsigned long total_slots, cursor;
+	unsigned int scanned = 0, submitted = 0, moved_ok;
+	unsigned int est_freed_pages = 0;
+	struct zram_prefetch_ctl pf_ctl;
+	struct blk_plug plug;
+
+	if (!init_done(zram) || !zram->backing_dev || !zram->packed_wb)
+		return 0;
+	if (!force && !zram_packed_defrag_due(zram))
+		return 0;
+	if (atomic_read(&zram->pp_in_progress))
+		return 0;
+
+	total_slots = zram->disksize >> PAGE_SHIFT;
+	if (!total_slots)
+		return 0;
+
+	cursor = READ_ONCE(zram->bd_defrag_cursor);
+	if (cursor >= total_slots)
+		cursor = 0;
+
+	atomic_set(&pf_ctl.num_inflight, 1);
+	atomic64_set(&pf_ctl.processed_bytes, 0);
+	init_completion(&pf_ctl.done);
+
+	blk_start_plug(&plug);
+	while (scanned < ZRAM_WB_DEFRAG_SCAN &&
+	       submitted < ZRAM_WB_DEFRAG_MOVE &&
+	       scanned < total_slots) {
+		struct zram_packed_object packed = {};
+		unsigned int ext_pages = 0;
+		struct page *page;
+		u32 index;
+		int err;
+
+		if (!zram_can_store_page(zram) ||
+		    atomic_read(&zram->pp_in_progress))
+			break;
+
+		index = cursor++;
+		if (cursor >= total_slots)
+			cursor = 0;
+		scanned++;
+
+		if (!slot_trylock(zram, index))
+			continue;
+
+		if (test_slot_flag(zram, index, ZRAM_WB) &&
+		    test_slot_flag(zram, index, ZRAM_WB_PACKED) &&
+		    !test_slot_flag(zram, index, ZRAM_PP_SLOT)) {
+			struct zram_wb_object *obj;
+
+			obj = (struct zram_wb_object *)get_slot_handle(zram, index);
+			if (obj->extent->nr_pages > 1 &&
+			    refcount_read(&obj->extent->refs) == 1) {
+				ext_pages = obj->extent->nr_pages;
+				zram_get_packed_object(zram, index, &packed);
+			}
+		}
+		slot_unlock(zram, index);
+
+		if (!packed.object)
+			continue;
+
+		page = alloc_page(GFP_NOWAIT | __GFP_NOWARN);
+		if (!page) {
+			zram_put_wb_extent(zram, packed.object->extent);
+			break;
+		}
+
+		err = zram_read_packed(zram, page, index, &packed, NULL, &pf_ctl);
+		if (err) {
+			__free_page(page);
+			break;
+		}
+		submitted++;
+		est_freed_pages += ext_pages;
+	}
+	blk_finish_plug(&plug);
+
+	WRITE_ONCE(zram->bd_defrag_cursor, cursor);
+	zram_prefetch_dec_and_wake(&pf_ctl);
+	wait_for_completion(&pf_ctl.done);
+
+	moved_ok = atomic64_read(&pf_ctl.processed_bytes) >> PAGE_SHIFT;
+	atomic64_inc(&zram->stats.bd_packed_defrag_passes);
+	if (moved_ok) {
+		atomic64_add(moved_ok, &zram->stats.bd_packed_defrag_moved);
+		if (moved_ok == submitted)
+			atomic64_add(est_freed_pages,
+				     &zram->stats.bd_packed_defrag_freed_pages);
+	}
+	return moved_ok;
+}
+
+static void zram_packed_defrag_work(struct work_struct *work)
+{
+	struct zram *zram = container_of(to_delayed_work(work),
+					 struct zram, wb_defrag_work);
+	unsigned int moved;
+
+	if (!down_read_trylock(&zram->init_lock))
+		return;
+
+	moved = zram_packed_defrag_run(zram, false);
+	if (moved && zram_packed_defrag_due(zram))
+		schedule_delayed_work(&zram->wb_defrag_work,
+				      msecs_to_jiffies(ZRAM_WB_DEFRAG_DELAY_MS));
+
+	up_read(&zram->init_lock);
+}
+
 static int decompress_bdev_page(struct zram *zram, struct page *page, u32 index)
 {
 	struct zcomp_dstrm *zstrm;
@@ -2923,6 +3128,7 @@ static int read_from_bdev(struct zram *zram, struct page *page, u32 index,
 }
 #else
 static inline void zram_wb_cache_init(struct zram *zram) {}
+static inline void zram_packed_defrag_cancel(struct zram *zram) {}
 static inline void reset_bdev(struct zram *zram) {};
 static int read_from_bdev(struct zram *zram, struct page *page, u32 index,
 			  unsigned long blk_idx, struct bio *parent)
@@ -4329,6 +4535,8 @@ static void zram_reset_device(struct zram *zram)
 	set_capacity_and_notify(zram->disk, 0);
 	part_stat_set_all(zram->disk->part0, 0);
 
+	zram_packed_defrag_cancel(zram);
+
 	/* I/O operation under all of CPU are done so let's free */
 	zram_meta_free(zram, zram->disksize);
 	zram->disksize = 0;
@@ -4478,6 +4686,8 @@ static DEVICE_ATTR_RW(packed_writeback);
 static DEVICE_ATTR_RW(packed_read_cache_bytes);
 static DEVICE_ATTR_RO(packed_read_cache_stat);
 static DEVICE_ATTR_RO(packed_wb_stat);
+static DEVICE_ATTR_RW(packed_defrag);
+static DEVICE_ATTR_RO(packed_defrag_stat);
 #endif
 #ifdef CONFIG_ZRAM_MULTI_COMP
 static DEVICE_ATTR_RW(recomp_algorithm);
@@ -4509,6 +4719,8 @@ static struct attribute *zram_disk_attrs[] = {
 	&dev_attr_packed_read_cache_bytes.attr,
 	&dev_attr_packed_read_cache_stat.attr,
 	&dev_attr_packed_wb_stat.attr,
+	&dev_attr_packed_defrag.attr,
+	&dev_attr_packed_defrag_stat.attr,
 #endif
 	&dev_attr_io_stat.attr,
 	&dev_attr_mm_stat.attr,
@@ -4569,7 +4781,9 @@ static int zram_add(void)
 #ifdef CONFIG_ZRAM_WRITEBACK
 	zram->wb_batch_size = 32;
 	zram->compressed_wb = true;
+	zram->packed_defrag = true;
 	zram->wb_cache_bytes = ZRAM_WB_CACHE_DEFAULT;
+	INIT_DELAYED_WORK(&zram->wb_defrag_work, zram_packed_defrag_work);
 #endif
 
 	/* gendisk structure */
