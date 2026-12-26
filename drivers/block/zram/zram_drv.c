@@ -2614,11 +2614,19 @@ static void zram_packed_read_work(struct work_struct *work)
 	}
 
 	if (!io->error && !io->direct) {
-		for (i = 0; i < io->nr_pages; i++)
-			if (io->read_mask & BIT(i))
-				zram_wb_cache_store(io->zram->wb_cache,
-						    io->packed.object->extent,
-						    io->first_block + i, io->pages[i]);
+		/*
+		 * Only cache backing blocks when at least one sibling object
+		 * still lives in the same extent (this slot + this in-flight
+		 * read already account for 2 references).
+		 */
+		if (refcount_read(&io->packed.object->extent->refs) > 2) {
+			for (i = 0; i < io->nr_pages; i++)
+				if (io->read_mask & BIT(i))
+					zram_wb_cache_store(io->zram->wb_cache,
+							    io->packed.object->extent,
+							    io->first_block + i,
+							    io->pages[i]);
+		}
 		io->error = zram_decode_packed(io);
 	}
 
