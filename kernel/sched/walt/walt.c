@@ -1973,7 +1973,7 @@ static void rollover_cpu_window(struct rq *rq, bool full_window)
 			}
 		}
 		cut = (max2 + max3) >> 1;
-		cut = (cut > 10) ? (cut - 10) : 0;
+		cut = (cut < 64) ? 0 : (cut - 10);
 		if (cut > 400)
 			cut = 400;
 		ema = READ_ONCE(walt_mid_top2_ema);
@@ -4616,6 +4616,35 @@ unsigned int walt_cpu_wall_busy_pct_lockless(int cpu)
 	if (util >= cur_cap)
 		return 100;
 	return (unsigned int)div64_ul(util * 100ULL, cur_cap);
+}
+
+bool walt_cpu_wall_busy_exceeds_pct_lockless(int cpu, unsigned int thresh_pct)
+{
+	struct walt_rq *wrq = &per_cpu(walt_rq, cpu);
+	struct walt_sched_cluster *cluster = cpu_cluster(cpu);
+	u64 busy_scaled;
+	unsigned long util, cap;
+	unsigned int cur_freq, max_freq;
+
+	if (!cluster)
+		return false;
+
+	max_freq = cluster->max_possible_freq;
+	if (!max_freq)
+		return false;
+
+	busy_scaled = READ_ONCE(wrq->prev_runnable_sum) +
+		      READ_ONCE(wrq->grp_time.prev_runnable_sum);
+	util = scale_time_to_util(busy_scaled);
+	if (!util)
+		return false;
+
+	cur_freq = cpufreq_cpu_real_freq(cpu) ?: READ_ONCE(cluster->cur_freq);
+	if (!cur_freq || cur_freq > max_freq)
+		cur_freq = max_freq;
+
+	cap = arch_scale_cpu_capacity(cpu);
+	return (u64)util * max_freq * 100ULL > (u64)cap * cur_freq * thresh_pct;
 }
 
 bool walt_sf_cap_update_busy_gate(int cpu)

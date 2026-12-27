@@ -964,10 +964,16 @@ static void walt_newidle_balance(struct rq *this_rq,
 		goto rt_pulled;
 
 	{
-		bool prime_queued = (num_sched_clusters > 2 &&
-				     wrq->cluster->id > 0 &&
-				     !is_max_possible_cluster_cpu(this_cpu) &&
-				     cpu_rq(cpumask_first(&sched_cluster[num_sched_clusters - 1]->cpus))->cfs.h_nr_runnable >= 2);
+		bool prime_queued = false;
+
+		if (num_sched_clusters > 2 && wrq->cluster->id > 0 &&
+		    !is_max_possible_cluster_cpu(this_cpu)) {
+			int pcpu = cpumask_first(&sched_cluster[num_sched_clusters - 1]->cpus);
+			unsigned int prun = READ_ONCE(cpu_rq(pcpu)->cfs.h_nr_runnable);
+
+			prime_queued = (prun >= 2 &&
+					prun > READ_ONCE(per_cpu(walt_rq, pcpu).num_mvp_tasks));
+		}
 
 		if (!force_overload && !READ_ONCE(this_rq->rd->overloaded) && !prime_queued)
 			goto repin;
@@ -1176,7 +1182,8 @@ static void walt_nohz_balancer_kick(void *unused, struct rq *rq,
 	 * so we have to check for nr_running >= 2 here.
 	 */
 	if ((rq->nr_running >= 2 && cpu_overutilized(rq->cpu)) ||
-	    (is_max_possible_cluster_cpu(rq->cpu) && rq->cfs.h_nr_runnable >= 2)) {
+	    (is_max_possible_cluster_cpu(rq->cpu) && rq->cfs.h_nr_runnable >= 2 &&
+	     rq->cfs.h_nr_runnable > READ_ONCE(per_cpu(walt_rq, rq->cpu).num_mvp_tasks))) {
 		*flags = NOHZ_KICK_MASK;
 		trace_walt_nohz_balance_kick(rq);
 	}
@@ -1410,7 +1417,7 @@ out:
 }
 
 
-static atomic_t prime_displaced_mvp_cpu = ATOMIC_INIT(-1);
+static atomic_t prime_displaced_mvp_cpu ____cacheline_aligned_in_smp = ATOMIC_INIT(-1);
 static u64 prime_displaced_mvp_ts;
 static int prime_reclaim_dst_cpu = -1;
 static struct irq_work prime_mvp_reclaim_irq_work;
@@ -1530,7 +1537,8 @@ void walt_prime_mvp_reclaim_on_schedule(struct task_struct *prev,
 
 	if (walt_fair_task(next) &&
 	    READ_ONCE(next_wts->mvp_prio) >= WALT_TASK_BOOST_MVP) {
-		atomic_set(&prime_displaced_mvp_cpu, -1);
+		if (unlikely(atomic_read(&prime_displaced_mvp_cpu) != -1))
+			atomic_set(&prime_displaced_mvp_cpu, -1);
 		return;
 	}
 

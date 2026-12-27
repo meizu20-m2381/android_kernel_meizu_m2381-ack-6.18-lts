@@ -250,9 +250,9 @@ static inline void update_busy_hyst_end_time(int cpu, int enq,
 			capacity_orig_of(cpu))
 		load_trigger = true;
 
-	if (dequeue &&
-	    walt_cpu_wall_busy_pct_lockless(cpu) >
-	    sysctl_sched_coloc_busy_hyst_cpu_busy_pct[cpu])
+	if (dequeue && per_cpu(coloc_hyst_time, cpu) &&
+	    walt_cpu_wall_busy_exceeds_pct_lockless(cpu,
+		sysctl_sched_coloc_busy_hyst_cpu_busy_pct[cpu]))
 		coloc_load_trigger = true;
 
 	if (dequeue) {
