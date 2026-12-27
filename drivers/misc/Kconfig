@@ -687,4 +687,12 @@ source "drivers/misc/mchp_pci1xxxx/Kconfig"
 source "drivers/misc/keba/Kconfig"
 source "drivers/misc/amd-sbi/Kconfig"
 source "drivers/misc/rp1/Kconfig"
+config M2381_PERF_WATCH
+	tristate "Meizu 20 (M2381) event-driven LMH / SmartFreq / Thermal dmesg monitor"
+	depends on TRACEPOINTS && THERMAL && CPU_FREQ
+	help
+	  Optional loadable kernel module that attaches to LMH hw_pressure,
+	  WALT SmartFreq, and thermal tracepoints on insmod and logs state
+	  transitions to dmesg. Zero overhead when unloaded.
+
 endmenu
