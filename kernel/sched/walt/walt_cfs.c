@@ -886,12 +886,10 @@ static inline unsigned long walt_em_cpu_energy(struct em_perf_domain *pd,
 		unsigned int real_freq = cpufreq_cpu_real_freq(cpu);
 		unsigned int ref_freq = arch_scale_freq_ref(cpu);
 
-		if (real_freq && ref_freq && !arch_scale_hw_pressure(cpu)) {
-			unsigned long real_scale =
-				((unsigned long)real_freq << SCHED_CAPACITY_SHIFT) /
-				ref_freq;
-			freq_scale = max(freq_scale, real_scale);
-		}
+		if (real_freq && ref_freq && !arch_scale_hw_pressure(cpu) &&
+		    ((u64)real_freq << SCHED_CAPACITY_SHIFT) > (u64)freq_scale * ref_freq)
+			freq_scale = ((unsigned long)real_freq << SCHED_CAPACITY_SHIFT) /
+				     ref_freq;
 
 		max_util = max(max_util,
 			       (freq_scale * scale_cpu) >> SCHED_CAPACITY_SHIFT);
@@ -994,86 +992,107 @@ walt_pd_compute_energy(struct task_struct *p, int dst_cpu, struct perf_domain *p
 	return walt_em_cpu_energy(pd->em_pd, max_util, sum_util, output, x);
 }
 
-static inline unsigned long
-walt_pd_effective_max_util(int cpu, unsigned long max_util)
+struct walt_coupled_eas_ctx {
+	struct perf_domain *pds[MAX_CLUSTERS];
+	int first_cpu[MAX_CLUSTERS];
+	int peer_idx[MAX_CLUSTERS];
+	unsigned long floor_util[MAX_CLUSTERS];
+	unsigned int nr_pds;
+};
+
+static inline unsigned long walt_pd_freq_floor_util(int cpu)
 {
 	unsigned long scale_cpu = arch_scale_cpu_capacity(cpu);
 	unsigned long freq_scale = arch_scale_freq_capacity(cpu);
 	unsigned int real_freq = cpufreq_cpu_real_freq(cpu);
 	unsigned int ref_freq = arch_scale_freq_ref(cpu);
 
-	if (real_freq && ref_freq && !arch_scale_hw_pressure(cpu)) {
-		unsigned long real_scale =
-			((unsigned long)real_freq << SCHED_CAPACITY_SHIFT) /
-			ref_freq;
-		freq_scale = max(freq_scale, real_scale);
-	}
+	if (real_freq && ref_freq && !arch_scale_hw_pressure(cpu) &&
+	    ((u64)real_freq << SCHED_CAPACITY_SHIFT) > (u64)freq_scale * ref_freq)
+		freq_scale = ((unsigned long)real_freq << SCHED_CAPACITY_SHIFT) /
+			     ref_freq;
 
-	max_util = max(max_util,
-		       (freq_scale * scale_cpu) >> SCHED_CAPACITY_SHIFT);
-	if (max_util >= 1024)
-		max_util = 1023;
-
-	return max_util;
+	return (freq_scale * scale_cpu) >> SCHED_CAPACITY_SHIFT;
 }
 
-static inline long
-walt_compute_energy_coupled(struct task_struct *p, int dst_cpu,
-			    struct perf_domain *pd_head,
-			    cpumask_t *candidates, u64 *prs,
-			    struct compute_energy_output *output)
+static void walt_coupled_eas_init(struct walt_coupled_eas_ctx *ctx,
+				  struct task_struct *p,
+				  struct perf_domain *pd_head,
+				  cpumask_t *candidates)
 {
 	struct perf_domain *pd;
-	struct perf_domain *pds[MAX_CLUSTERS];
-	unsigned long pd_max_util[MAX_CLUSTERS];
-	unsigned long pd_sum_util[MAX_CLUSTERS];
-	int pd_first_cpu[MAX_CLUSTERS];
-	unsigned int nr_pds = 0;
 	unsigned int i, j;
-	bool prev_dst_same_cluster = same_cluster(task_cpu(p), dst_cpu);
-	long energy = 0;
 
-	for (pd = pd_head; pd && nr_pds < MAX_CLUSTERS; pd = pd->next) {
+	ctx->nr_pds = 0;
+
+	for (pd = pd_head; pd && ctx->nr_pds < MAX_CLUSTERS; pd = pd->next) {
 		struct cpumask *pd_mask = perf_domain_span(pd);
 
 		if (cpumask_intersects(candidates, pd_mask) ||
 		    cpumask_test_cpu(task_cpu(p), pd_mask)) {
-			pds[nr_pds] = pd;
-			pd_first_cpu[nr_pds] = cpumask_first(pd_mask);
-			nr_pds++;
+			ctx->pds[ctx->nr_pds] = pd;
+			ctx->first_cpu[ctx->nr_pds] = cpumask_first(pd_mask);
+			ctx->peer_idx[ctx->nr_pds] = -1;
+			ctx->nr_pds++;
 		}
 	}
 
-	/* Include any coupled peer domain not already in the evaluated set. */
-	for (i = 0; i < nr_pds && nr_pds < MAX_CLUSTERS; i++) {
+	/* Resolve coupled peer domains once per wakeup. */
+	for (i = 0; i < ctx->nr_pds; i++) {
 		int peer_cpu = -1;
 
-		cpufreq_cpu_predict_peer_freq(pd_first_cpu[i], 0, &peer_cpu);
+		if (ctx->peer_idx[i] >= 0)
+			continue;
+
+		cpufreq_cpu_predict_peer_freq(ctx->first_cpu[i], 0, &peer_cpu);
 		if (peer_cpu < 0)
 			continue;
 
-		for (j = 0; j < nr_pds; j++) {
-			if (cpumask_test_cpu(peer_cpu, perf_domain_span(pds[j])))
+		for (j = 0; j < ctx->nr_pds; j++) {
+			if (cpumask_test_cpu(peer_cpu, perf_domain_span(ctx->pds[j]))) {
+				if (j != i) {
+					ctx->peer_idx[i] = j;
+					ctx->peer_idx[j] = i;
+				}
 				break;
+			}
 		}
-		if (j < nr_pds)
+		if (j < ctx->nr_pds || ctx->nr_pds >= MAX_CLUSTERS)
 			continue;
 
 		for (pd = pd_head; pd; pd = pd->next) {
 			struct cpumask *pd_mask = perf_domain_span(pd);
 
 			if (cpumask_test_cpu(peer_cpu, pd_mask)) {
-				pds[nr_pds] = pd;
-				pd_first_cpu[nr_pds] = cpumask_first(pd_mask);
-				nr_pds++;
+				unsigned int idx = ctx->nr_pds++;
+
+				ctx->pds[idx] = pd;
+				ctx->first_cpu[idx] = cpumask_first(pd_mask);
+				ctx->peer_idx[i] = idx;
+				ctx->peer_idx[idx] = i;
 				break;
 			}
 		}
 	}
 
+	for (i = 0; i < ctx->nr_pds; i++)
+		ctx->floor_util[i] = walt_pd_freq_floor_util(ctx->first_cpu[i]);
+}
+
+static inline long
+walt_compute_energy_coupled(struct task_struct *p, int dst_cpu,
+			    const struct walt_coupled_eas_ctx *ctx, u64 *prs,
+			    struct compute_energy_output *output)
+{
+	unsigned long pd_max_util[MAX_CLUSTERS];
+	unsigned long pd_sum_util[MAX_CLUSTERS];
+	unsigned int i;
+	bool prev_dst_same_cluster = same_cluster(task_cpu(p), dst_cpu);
+	long energy = 0;
+
 	/* Pass 1: compute per-domain predicted sum_util and effective max_util. */
-	for (i = 0; i < nr_pds; i++) {
-		struct cpumask *pd_mask = perf_domain_span(pds[i]);
+	for (i = 0; i < ctx->nr_pds; i++) {
+		struct cpumask *pd_mask = perf_domain_span(ctx->pds[i]);
 		unsigned long max_util = 0, sum_util = 0;
 		int cpu;
 
@@ -1087,62 +1106,55 @@ walt_compute_energy_coupled(struct task_struct *p, int dst_cpu,
 		}
 
 		pd_sum_util[i] = sum_util;
-		if (sum_util)
-			pd_max_util[i] = walt_pd_effective_max_util(pd_first_cpu[i],
-								    scale_time_to_util(max_util));
-		else
+		if (sum_util) {
+			unsigned long eff_util = max(scale_time_to_util(max_util),
+						     ctx->floor_util[i]);
+
+			pd_max_util[i] = (eff_util >= 1024) ? 1023 : eff_util;
+		} else {
 			pd_max_util[i] = 0;
-	}
-
-	/* Pass 2: propagate predicted shared-rail voltage floor to coupled peer. */
-	for (i = 0; i < nr_pds; i++) {
-		struct walt_sched_cluster *cluster, *peer_cluster;
-		unsigned long pred_freq;
-		unsigned int peer_min_freq;
-		int peer_cpu = -1;
-
-		if (!pd_sum_util[i])
-			continue;
-
-		cluster = cpu_cluster(pd_first_cpu[i]);
-		pred_freq = mult_frac(cluster->max_possible_freq, pd_max_util[i], 1024);
-		pred_freq += pred_freq >> 2;
-
-		peer_min_freq = cpufreq_cpu_predict_peer_freq(pd_first_cpu[i],
-							      pred_freq, &peer_cpu);
-		if (!peer_min_freq || peer_cpu < 0)
-			continue;
-
-		for (j = 0; j < nr_pds; j++) {
-			unsigned long coupled_util;
-
-			if (j == i || !pd_sum_util[j])
-				continue;
-			if (!cpumask_test_cpu(peer_cpu, perf_domain_span(pds[j])))
-				continue;
-
-			peer_cluster = cpu_cluster(pd_first_cpu[j]);
-			if (!peer_cluster->max_possible_freq)
-				break;
-
-			coupled_util = DIV_ROUND_UP_ULL((u64)peer_min_freq * 4096,
-							(u64)peer_cluster->max_possible_freq * 5);
-			if (coupled_util >= 1024)
-				coupled_util = 1023;
-			pd_max_util[j] = max(pd_max_util[j], coupled_util);
-			break;
 		}
 	}
 
+	/* Pass 2: propagate predicted shared-rail voltage floor to coupled peer. */
+	for (i = 0; i < ctx->nr_pds; i++) {
+		int j = ctx->peer_idx[i];
+		struct walt_sched_cluster *cluster, *peer_cluster;
+		unsigned long pred_freq, coupled_util;
+		unsigned int peer_min_freq;
+
+		if (j < 0 || !pd_sum_util[i] || !pd_sum_util[j])
+			continue;
+
+		cluster = cpu_cluster(ctx->first_cpu[i]);
+		pred_freq = ((u64)cluster->max_possible_freq * pd_max_util[i]) >> 10;
+		pred_freq += pred_freq >> 2;
+
+		peer_min_freq = cpufreq_cpu_predict_peer_freq(ctx->first_cpu[i],
+							      pred_freq, NULL);
+		if (!peer_min_freq)
+			continue;
+
+		peer_cluster = cpu_cluster(ctx->first_cpu[j]);
+		if (!peer_cluster->max_possible_freq)
+			continue;
+
+		coupled_util = DIV_ROUND_UP_ULL((u64)peer_min_freq * 4096,
+						(u64)peer_cluster->max_possible_freq * 5);
+		if (coupled_util >= 1024)
+			coupled_util = 1023;
+		pd_max_util[j] = max(pd_max_util[j], coupled_util);
+	}
+
 	/* Pass 3: accumulate coupled domain energies. */
-	for (i = 0; i < nr_pds; i++) {
+	for (i = 0; i < ctx->nr_pds; i++) {
 		unsigned long cost = 0;
 
 		if (output)
-			output->cluster_first_cpu[i] = pd_first_cpu[i];
+			output->cluster_first_cpu[i] = ctx->first_cpu[i];
 
 		if (pd_sum_util[i]) {
-			cost = get_util_to_cost(pd_first_cpu[i], pd_max_util[i]);
+			cost = get_util_to_cost(ctx->first_cpu[i], pd_max_util[i]);
 			energy += cost * pd_sum_util[i];
 		}
 
@@ -1158,13 +1170,15 @@ walt_compute_energy_coupled(struct task_struct *p, int dst_cpu,
 
 static inline long
 walt_compute_energy(struct task_struct *p, int dst_cpu, struct perf_domain *pd,
-			cpumask_t *candidates, u64 *prs, struct compute_energy_output *output)
+			cpumask_t *candidates, u64 *prs,
+			const struct walt_coupled_eas_ctx *coupled_ctx,
+			struct compute_energy_output *output)
 {
 	long energy = 0;
 	unsigned int x = 0;
 
-	if (READ_ONCE(sysctl_sched_coupled_eas))
-		return walt_compute_energy_coupled(p, dst_cpu, pd, candidates,
+	if (coupled_ctx)
+		return walt_compute_energy_coupled(p, dst_cpu, coupled_ctx,
 						   prs, output);
 
 	for (; pd; pd = pd->next) {
@@ -1435,17 +1449,24 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 		goto unlock;
 	}
 
+	struct walt_coupled_eas_ctx coupled_ctx;
+	const struct walt_coupled_eas_ctx *coupled_ctx_ptr = NULL;
+
 	if (READ_ONCE(p->__state) == TASK_WAKING)
 		delta = task_util(p);
 
 	if (cpumask_test_cpu(prev_cpu, p->cpus_ptr) && !__cpu_overutilized(prev_cpu, delta)) {
+		if (READ_ONCE(sysctl_sched_coupled_eas)) {
+			walt_coupled_eas_init(&coupled_ctx, p, pd, candidates);
+			coupled_ctx_ptr = &coupled_ctx;
+		}
 		if (trace_sched_compute_energy_enabled()) {
 			memset(&output, 0, sizeof(output));
 			prev_energy = walt_compute_energy(p, prev_cpu, pd, candidates, fbt_env.prs,
-					&output);
+					coupled_ctx_ptr, &output);
 		} else {
 			prev_energy = walt_compute_energy(p, prev_cpu, pd, candidates, fbt_env.prs,
-					NULL);
+					coupled_ctx_ptr, NULL);
 		}
 
 		best_energy = prev_energy;
@@ -1455,6 +1476,10 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 		if (weight == 1) {
 			best_energy_cpu = first_cpu;
 			goto unlock;
+		}
+		if (READ_ONCE(sysctl_sched_coupled_eas)) {
+			walt_coupled_eas_init(&coupled_ctx, p, pd, candidates);
+			coupled_ctx_ptr = &coupled_ctx;
 		}
 	}
 
@@ -1466,10 +1491,10 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 		if (trace_sched_compute_energy_enabled()) {
 			memset(&output, 0, sizeof(output));
 			cur_energy = walt_compute_energy(p, cpu, pd, candidates, fbt_env.prs,
-					&output);
+					coupled_ctx_ptr, &output);
 		} else {
 			cur_energy = walt_compute_energy(p, cpu, pd, candidates, fbt_env.prs,
-					NULL);
+					coupled_ctx_ptr, NULL);
 		}
 
 		if (cur_energy < best_energy) {

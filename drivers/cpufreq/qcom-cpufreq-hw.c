@@ -47,6 +47,7 @@ struct qcom_cpufreq_soc_data {
 struct qcom_cpufreq_lut_entry {
 	u32 freq;
 	u32 volt;
+	u32 peer_freq;
 };
 
 struct qcom_cpufreq_data {
@@ -71,6 +72,7 @@ struct qcom_cpufreq_data {
 	struct qcom_cpufreq_data *peer;
 	struct qcom_cpufreq_lut_entry lut[LUT_MAX_ENTRIES];
 	unsigned int lut_count;
+	bool peer_lut_ready;
 	unsigned int req_freq;
 	unsigned int req_volt;
 	unsigned int real_freq;
@@ -213,6 +215,43 @@ static unsigned int qcom_cpufreq_hw_get_real_freq(struct cpufreq_policy *policy)
 	return real_freq ?: policy->cur;
 }
 
+static void qcom_cpufreq_build_peer_lut(struct qcom_cpufreq_data *data,
+					struct qcom_cpufreq_data *peer)
+{
+	unsigned int i;
+
+	if (!data || !peer || !data->lut_count || !peer->lut_count)
+		return;
+
+	for (i = 0; i < data->lut_count; i++)
+		data->lut[i].peer_freq =
+			qcom_cpufreq_volt_to_freq(peer, data->lut[i].volt);
+
+	for (i = 0; i < peer->lut_count; i++)
+		peer->lut[i].peer_freq =
+			qcom_cpufreq_volt_to_freq(data, peer->lut[i].volt);
+
+	smp_store_release(&data->peer_lut_ready, true);
+	smp_store_release(&peer->peer_lut_ready, true);
+}
+
+static unsigned int qcom_cpufreq_predict_peer_lut(const struct qcom_cpufreq_data *data,
+						  unsigned int req_freq)
+{
+	unsigned int lo = 0, hi = data->lut_count - 1;
+
+	while (lo < hi) {
+		unsigned int mid = lo + ((hi - lo) >> 1);
+
+		if (data->lut[mid].freq >= req_freq)
+			hi = mid;
+		else
+			lo = mid + 1;
+	}
+
+	return data->lut[lo].peer_freq;
+}
+
 static unsigned int qcom_cpufreq_hw_predict_peer_freq(struct cpufreq_policy *policy,
 						      unsigned int req_freq,
 						      int *peer_cpu)
@@ -238,6 +277,9 @@ static unsigned int qcom_cpufreq_hw_predict_peer_freq(struct cpufreq_policy *pol
 
 	if (!req_freq)
 		return 0;
+
+	if (likely(smp_load_acquire(&data->peer_lut_ready)))
+		return qcom_cpufreq_predict_peer_lut(data, req_freq);
 
 	volt = qcom_cpufreq_freq_to_volt(data, req_freq);
 	return qcom_cpufreq_volt_to_freq(peer, volt);
@@ -769,8 +811,16 @@ static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 	if (ret)
 		goto free_lut;
 
-	data->policy = policy;
-	qcom_cpufreq_sync_coupled_freq(data, qcom_cpufreq_get_freq(policy));
+	{
+		unsigned long flags;
+
+		raw_spin_lock_irqsave(&qcom_coupled_lock, flags);
+		WRITE_ONCE(data->policy, policy);
+		if (data->peer)
+			qcom_cpufreq_build_peer_lut(data, data->peer);
+		raw_spin_unlock_irqrestore(&qcom_coupled_lock, flags);
+	}
+	qcom_cpufreq_get_freq(policy);
 	return 0;
 
 free_lut:
@@ -792,7 +842,10 @@ static void qcom_cpufreq_hw_cpu_exit(struct cpufreq_policy *policy)
 
 	qcom_cpufreq_hw_lmh_exit(data);
 	raw_spin_lock_irqsave(&qcom_coupled_lock, flags);
-	data->policy = NULL;
+	WRITE_ONCE(data->peer_lut_ready, false);
+	if (data->peer)
+		WRITE_ONCE(data->peer->peer_lut_ready, false);
+	WRITE_ONCE(data->policy, NULL);
 	data->req_freq = 0;
 	data->req_volt = 0;
 	WRITE_ONCE(data->real_freq, 0);
