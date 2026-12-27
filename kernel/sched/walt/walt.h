@@ -294,6 +294,10 @@ struct walt_rq {
 	/* UCLAMP tracking */
 	unsigned long		uclamp_limit[UCLAMP_CNT];
 	u64			lrb_pipeline_start_time; /* lrb = long_running_boost */
+	u64			non_idle_exec_ns;
+	u64			non_idle_start_ns;
+	u16			mid_curr_max_util;
+	u16			mid_prev_max_util;
 };
 
 #define MAX_ZONES 10
@@ -573,8 +577,15 @@ extern unsigned int sysctl_sched_task_unfilter_period;
 extern unsigned int sysctl_walt_low_latency_task_threshold; /* disabled by default */
 extern unsigned int sysctl_sched_sync_hint_enable;
 extern unsigned int sysctl_sched_sync_handoff_us;
+extern unsigned int sysctl_sched_prime_mvp_reclaim_us;
+extern void walt_prime_mvp_reclaim_on_schedule(struct task_struct *prev,
+					       struct task_struct *next,
+					       struct rq *rq);
 extern unsigned int sysctl_sched_rt_idle_prev_margin;
 extern unsigned int sysctl_sched_mid_prefer_util;
+extern unsigned int sysctl_sched_mid_busy_bias;
+extern unsigned int sysctl_sched_mid_prev_cold_us;
+extern unsigned int walt_mid_top2_ema;
 extern unsigned int sysctl_sched_suppress_region2;
 extern unsigned int sysctl_sched_skip_sp_newly_idle_lb;
 extern unsigned int sysctl_sched_asymcap_boost;

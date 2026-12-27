@@ -330,16 +330,24 @@ static inline bool is_mid_a710_cpu(int cpu)
 
 static inline int walt_mid_core_pref(struct task_struct *p, unsigned long task_util_val)
 {
-	unsigned int thresh = READ_ONCE(sysctl_sched_mid_prefer_util);
-	unsigned int heavy_thresh;
+	unsigned int base = READ_ONCE(sysctl_sched_mid_prefer_util);
+	unsigned int ema, dyn_heavy, heavy_thresh, light_thresh;
 
-	if (!thresh)
+	if (!base)
 		return 0;
 
-	heavy_thresh = task_in_related_thread_group(p) ? (thresh * 4 / 5) : thresh;
+	ema = READ_ONCE(walt_mid_top2_ema);
+	dyn_heavy = (ema * 7) >> 3;
+	if (dyn_heavy < base)
+		dyn_heavy = base;
+	else if (dyn_heavy > 250)
+		dyn_heavy = 250;
+
+	heavy_thresh = task_in_related_thread_group(p) ? (dyn_heavy * 4 / 5) : dyn_heavy;
 	if (task_util_val >= heavy_thresh)
 		return 1;
-	if (task_util_val <= (thresh >> 1))
+	light_thresh = min_t(unsigned int, dyn_heavy >> 1, 90);
+	if (task_util_val < light_thresh)
 		return -1;
 	return 0;
 }
@@ -376,19 +384,36 @@ bool select_prev_cpu_fastpath(int prev_cpu, int start_cpu, int order_index,
 	if (!(valid_part_haltable_prev_cpu || valid_prev_cpu))
 		return false;
 
-	if (valid_prev_cpu && prev_wrq->cluster->id == 1 &&
-	    is_mid_a710_cpu(prev_cpu) &&
-	    !READ_ONCE(cpu_rq(prev_cpu)->rd->overloaded) &&
-	    walt_mid_core_pref(p, uclamp_task_util(p)) > 0) {
-		unsigned int prev_lat = walt_get_idle_exit_latency(cpu_rq(prev_cpu));
-		int c;
+	if (valid_prev_cpu && prev_wrq->cluster->id == 1) {
+		int mid_pref = walt_mid_core_pref(p, uclamp_task_util(p));
+		bool wrong_tier = (mid_pref > 0 && is_mid_a710_cpu(prev_cpu)) ||
+				  (mid_pref < 0 && is_mid_a715_cpu(prev_cpu));
 
-		for (c = 3; c <= 4; c++) {
-			if (cpu_active(c) && !cpu_halted(c) && !is_reserved(c) &&
-			    cpumask_test_cpu(c, p->cpus_ptr) &&
-			    available_idle_cpu(c) &&
-			    walt_get_idle_exit_latency(cpu_rq(c)) <= prev_lat)
-				return false;
+		if (wrong_tier) {
+			unsigned int prev_lat = walt_get_idle_exit_latency(cpu_rq(prev_cpu));
+			struct walt_task_struct *wts =
+				(struct walt_task_struct *)android_task_vendor_data(p);
+			u64 cur_exec = READ_ONCE(prev_wrq->non_idle_exec_ns);
+			u64 snap_exec = READ_ONCE(wts->prev_cpu_exec_ns);
+			u64 intervening_ns = (cur_exec > snap_exec) ? (cur_exec - snap_exec) : 0;
+			u64 cold_ns = (u64)READ_ONCE(sysctl_sched_mid_prev_cold_us) * NSEC_PER_USEC;
+			bool prev_cold = (prev_lat > 1) ||
+					 (cold_ns ? (intervening_ns >= cold_ns) :
+						    (intervening_ns > 0));
+
+			if (prev_cold || !READ_ONCE(cpu_rq(prev_cpu)->rd->overloaded)) {
+				int start_c = (mid_pref > 0) ? 3 : 5;
+				int end_c = (mid_pref > 0) ? 4 : 6;
+				int c;
+
+				for (c = start_c; c <= end_c; c++) {
+					if (cpu_active(c) && !cpu_halted(c) && !is_reserved(c) &&
+					    cpumask_test_cpu(c, p->cpus_ptr) &&
+					    available_idle_cpu(c) &&
+					    walt_get_idle_exit_latency(cpu_rq(c)) <= prev_lat)
+						return false;
+				}
+			}
 		}
 	}
 
@@ -611,6 +636,18 @@ select_idle_cpu:
 			 * enqueued here.
 			 */
 			spare_cap = capacity_orig - new_cpu_util;
+
+			if (cluster_id == 1) {
+				unsigned int busy_bias = READ_ONCE(sysctl_sched_mid_busy_bias);
+
+				if (busy_bias) {
+					int mid_pref = walt_mid_core_pref(p, min_task_util);
+
+					if ((mid_pref > 0 && is_mid_a715_cpu(i)) ||
+					    (mid_pref < 0 && is_mid_a710_cpu(i)))
+						spare_cap += busy_bias;
+				}
+			}
 
 			/*
 			 * Try to spread the rtg high prio tasks so that they
@@ -1584,10 +1621,7 @@ static inline unsigned int walt_cfs_mvp_task_limit(struct task_struct *p)
 	if (wts->mvp_prio == WALT_BINDER_MVP)
 		return WALT_MVP_SLICE;
 
-	if (wts->mvp_prio == WALT_PIPELINE_MVP)
-		return 2 * WALT_MVP_LIMIT;
-
-	return WALT_MVP_LIMIT;
+	return 32000000U;
 }
 
 static void walt_cfs_insert_mvp_task(struct walt_rq *wrq, struct walt_task_struct *wts,
@@ -1629,8 +1663,8 @@ void walt_cfs_deactivate_mvp_task(struct rq *rq, struct task_struct *p)
  * slice expired: MVP slice is expired and other MVP can preempt.
  * slice not expired: This MVP task can continue to run.
  */
-#define MAX_MVP_TIME_NS			500000000ULL
-#define MVP_THROTTLE_TIME_NS		100000000ULL
+#define MAX_MVP_TIME_NS			100000000ULL
+#define MVP_THROTTLE_TIME_NS		5000000ULL
 static void walt_cfs_account_mvp_runtime(struct rq *rq, struct task_struct *curr)
 {
 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));

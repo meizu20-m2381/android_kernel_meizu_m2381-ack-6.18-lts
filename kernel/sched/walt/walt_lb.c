@@ -6,6 +6,7 @@
 
 #include <trace/hooks/sched.h>
 
+#include <linux/irq_work.h>
 #include "walt.h"
 #include "trace.h"
 #include "sysctl_walt_stats.h"
@@ -325,7 +326,7 @@ static int walt_lb_pull_tasks(int dst_cpu, int src_cpu,
 	struct rq *src_rq = cpu_rq(src_cpu);
 	unsigned long flags;
 	struct task_struct *p;
-	bool active_balance = false, to_lower, to_higher;
+	bool active_balance = false, to_lower, to_higher, prefer_small;
 	struct walt_rq *src_wrq = &per_cpu(walt_rq, src_cpu);
 	struct walt_task_struct *wts;
 	struct task_struct *pull_me;
@@ -335,6 +336,11 @@ static int walt_lb_pull_tasks(int dst_cpu, int src_cpu,
 
 	to_lower = check_for_higher_capacity(src_cpu, dst_cpu);
 	to_higher = check_for_higher_capacity(dst_cpu, src_cpu);
+	prefer_small = to_lower ||
+		(!to_higher &&
+		 READ_ONCE(sysctl_sched_mid_prefer_util) &&
+		 (src_cpu == 3 || src_cpu == 4) &&
+		 (dst_cpu == 5 || dst_cpu == 6));
 
 	raw_spin_lock_irqsave(&src_rq->__lock, flags);
 
@@ -354,7 +360,7 @@ static int walt_lb_pull_tasks(int dst_cpu, int src_cpu,
 		if (pull_me == NULL) {
 			pull_me = p;
 		} else {
-			if (to_lower) {
+			if (prefer_small) {
 				if (task_util(p) < task_util(pull_me))
 					pull_me = p;
 			} else if (task_util(p) > task_util(pull_me)) {
@@ -387,7 +393,7 @@ static int walt_lb_pull_tasks(int dst_cpu, int src_cpu,
 		if (pull_me == NULL) {
 			pull_me = p;
 		} else {
-			if (to_lower) {
+			if (prefer_small) {
 				if (task_util(p) < task_util(pull_me))
 					pull_me = p;
 			} else if (task_util(p) > task_util(pull_me)) {
@@ -1403,8 +1409,153 @@ out:
 	update_instruction_data(FIND_NEW_ILB);
 }
 
+
+static atomic_t prime_displaced_mvp_cpu = ATOMIC_INIT(-1);
+static u64 prime_displaced_mvp_ts;
+static int prime_reclaim_dst_cpu = -1;
+static struct irq_work prime_mvp_reclaim_irq_work;
+
+static void walt_prime_mvp_reclaim_irq_work_fn(struct irq_work *work)
+{
+	int src_cpu, dst_cpu;
+	struct rq *src_rq, *dst_rq;
+	struct walt_rq *src_wrq;
+	struct task_struct *p;
+	struct walt_task_struct *wts;
+	unsigned long flags;
+	u32 limit_us = READ_ONCE(sysctl_sched_prime_mvp_reclaim_us);
+	u64 now, disp_ts;
+	int ret;
+
+	if (unlikely(walt_disabled || !limit_us))
+		return;
+
+	src_cpu = atomic_xchg(&prime_displaced_mvp_cpu, -1);
+	dst_cpu = READ_ONCE(prime_reclaim_dst_cpu);
+	if (src_cpu < 0 || dst_cpu < 0 || src_cpu == dst_cpu ||
+	    !cpu_active(src_cpu) || !cpu_active(dst_cpu) ||
+	    cpu_halted(dst_cpu) || is_reserved(dst_cpu))
+		return;
+
+	now = walt_sched_clock();
+	disp_ts = READ_ONCE(prime_displaced_mvp_ts);
+	if (now < disp_ts || (now - disp_ts) > (u64)limit_us * NSEC_PER_USEC)
+		return;
+
+	dst_rq = cpu_rq(dst_cpu);
+	rcu_read_lock();
+	p = READ_ONCE(dst_rq->curr);
+	if (p && p != dst_rq->idle) {
+		if (!walt_fair_task(p)) {
+			rcu_read_unlock();
+			return;
+		}
+		wts = (struct walt_task_struct *)android_task_vendor_data(p);
+		if (READ_ONCE(wts->mvp_prio) >= WALT_TASK_BOOST_MVP) {
+			rcu_read_unlock();
+			return;
+		}
+	}
+	rcu_read_unlock();
+
+	src_rq = cpu_rq(src_cpu);
+	src_wrq = &per_cpu(walt_rq, src_cpu);
+
+	raw_spin_lock_irqsave(&walt_lb_migration_lock, flags);
+	raw_spin_lock(&src_rq->__lock);
+
+	p = src_rq->curr;
+	if (!p || p == src_rq->idle || !walt_fair_task(p) ||
+	    READ_ONCE(p->__state) != TASK_RUNNING ||
+	    p->nr_cpus_allowed == 1 ||
+	    !cpumask_test_cpu(dst_cpu, p->cpus_ptr) ||
+	    src_rq->active_balance ||
+	    is_reserved(dst_cpu) || cpu_halted(dst_cpu))
+		goto unlock;
+
+	wts = (struct walt_task_struct *)android_task_vendor_data(p);
+	if (READ_ONCE(wts->mvp_prio) < WALT_TASK_BOOST_MVP)
+		goto unlock;
+
+	if (task_current_donor(src_rq, p) ^ task_current(src_rq, p))
+		goto unlock;
+
+	src_rq->active_balance = 1;
+	src_rq->push_cpu = dst_cpu;
+	get_task_struct(p);
+	src_wrq->push_task = p;
+	raw_spin_unlock(&src_rq->__lock);
+
+	mark_reserved(dst_cpu);
+	raw_spin_unlock_irqrestore(&walt_lb_migration_lock, flags);
+
+	trace_walt_active_load_balance(p, src_cpu, dst_cpu, wts);
+	ret = stop_one_cpu_nowait(src_cpu,
+			stop_walt_lb_active_migration, src_rq,
+			&src_rq->active_balance_work);
+	if (!ret)
+		clear_reserved(dst_cpu);
+	else
+		wake_up_if_idle(dst_cpu);
+	return;
+
+unlock:
+	raw_spin_unlock(&src_rq->__lock);
+	raw_spin_unlock_irqrestore(&walt_lb_migration_lock, flags);
+}
+
+void walt_prime_mvp_reclaim_on_schedule(struct task_struct *prev,
+					struct task_struct *next,
+					struct rq *rq)
+{
+	u32 limit_us = READ_ONCE(sysctl_sched_prime_mvp_reclaim_us);
+	int cpu = cpu_of(rq);
+	struct walt_task_struct *next_wts;
+
+	if (unlikely(!limit_us))
+		return;
+
+	next_wts = (struct walt_task_struct *)android_task_vendor_data(next);
+
+	if (!is_max_possible_cluster_cpu(cpu)) {
+		if (walt_fair_task(next) &&
+		    READ_ONCE(next_wts->mvp_prio) >= WALT_TASK_BOOST_MVP) {
+			WRITE_ONCE(prime_displaced_mvp_ts, walt_sched_clock());
+			atomic_set_release(&prime_displaced_mvp_cpu, cpu);
+		} else if (atomic_read(&prime_displaced_mvp_cpu) == cpu) {
+			atomic_cmpxchg(&prime_displaced_mvp_cpu, cpu, -1);
+		}
+		return;
+	}
+
+	if (walt_fair_task(next) &&
+	    READ_ONCE(next_wts->mvp_prio) >= WALT_TASK_BOOST_MVP) {
+		atomic_set(&prime_displaced_mvp_cpu, -1);
+		return;
+	}
+
+	if (!walt_fair_task(prev) && prev != rq->idle &&
+	    (walt_fair_task(next) || next == rq->idle)) {
+		int src_cpu = atomic_read_acquire(&prime_displaced_mvp_cpu);
+
+		if (src_cpu >= 0 && src_cpu != cpu) {
+			u64 now = walt_sched_clock();
+			u64 disp_ts = READ_ONCE(prime_displaced_mvp_ts);
+
+			if (now >= disp_ts &&
+			    (now - disp_ts) <= (u64)limit_us * NSEC_PER_USEC) {
+				WRITE_ONCE(prime_reclaim_dst_cpu, cpu);
+				irq_work_queue(&prime_mvp_reclaim_irq_work);
+			} else {
+				atomic_cmpxchg(&prime_displaced_mvp_cpu, src_cpu, -1);
+			}
+		}
+	}
+}
+
 void walt_lb_init(void)
 {
+	init_irq_work(&prime_mvp_reclaim_irq_work, walt_prime_mvp_reclaim_irq_work_fn);
 	int cpu;
 
 	walt_lb_rotate_work_init();

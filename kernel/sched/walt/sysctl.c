@@ -19,6 +19,7 @@ static unsigned int one_hundred_thousand = 100000;
 static unsigned int two_hundred_million = 200000000;
 static int __maybe_unused two = 2;
 static int one_hundred = 100;
+static int five_hundred_twelve = 512;
 static int one_thousand = 1000;
 static int one_thousand_twenty_four = 1024;
 static int two_thousand = 2000;
@@ -90,8 +91,11 @@ const int sched_user_hint_max = 1000;
 unsigned int sysctl_walt_rtg_cfs_boost_prio; /* disabled by default */
 unsigned int sysctl_sched_sync_hint_enable;
 unsigned int sysctl_sched_sync_handoff_us = 50;
+unsigned int sysctl_sched_prime_mvp_reclaim_us = 2000;
 unsigned int sysctl_sched_rt_idle_prev_margin = 64;
-unsigned int sysctl_sched_mid_prefer_util = 100;
+unsigned int sysctl_sched_mid_prefer_util = 120;
+unsigned int sysctl_sched_mid_busy_bias = 64;
+unsigned int sysctl_sched_mid_prev_cold_us = 200;
 unsigned int sysctl_panic_on_walt_bug;
 unsigned int sysctl_sched_suppress_region2;
 unsigned int sysctl_sched_skip_sp_newly_idle_lb;
@@ -2042,6 +2046,15 @@ static struct ctl_table walt_table[] = {
 		.extra2		= &one_thousand,
 	},
 	{
+		.procname	= "sched_prime_mvp_reclaim_us",
+		.data		= &sysctl_sched_prime_mvp_reclaim_us,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= &one_hundred_thousand,
+	},
+	{
 		.procname	= "sched_rt_idle_prev_margin",
 		.data		= &sysctl_sched_rt_idle_prev_margin,
 		.maxlen		= sizeof(unsigned int),
@@ -2058,6 +2071,24 @@ static struct ctl_table walt_table[] = {
 		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= &one_thousand,
+	},
+	{
+		.procname	= "sched_mid_busy_bias",
+		.data		= &sysctl_sched_mid_busy_bias,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= &five_hundred_twelve,
+	},
+	{
+		.procname	= "sched_mid_prev_cold_us",
+		.data		= &sysctl_sched_mid_prev_cold_us,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= &one_hundred_thousand,
 	},
 	{
 		.procname       = "sched_suppress_region2",

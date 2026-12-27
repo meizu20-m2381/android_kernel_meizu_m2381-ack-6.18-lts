@@ -81,6 +81,7 @@ struct cgroup *apps_cgroup;
 struct cgroup *apps_topapp_cgroup;
 
 unsigned int __read_mostly sched_ravg_window = 20000000;
+unsigned int walt_mid_top2_ema;
 int min_possible_cluster_id;
 int max_possible_cluster_id;
 /* Initial task load. Newly created tasks are assigned this load. */
@@ -1946,6 +1947,36 @@ static void rollover_cpu_window(struct rq *rq, bool full_window)
 	wrq->nt_curr_runnable_sum = 0;
 	wrq->grp_time.curr_runnable_sum = 0;
 	wrq->grp_time.nt_curr_runnable_sum = 0;
+
+	if (wrq->cluster && wrq->cluster->id == 1) {
+		WRITE_ONCE(wrq->mid_prev_max_util,
+			   full_window ? 0 : wrq->mid_curr_max_util);
+		wrq->mid_curr_max_util = 0;
+	}
+
+	if (cpu_of(rq) == 1) {
+		unsigned int max1 = 0, max2 = 0, ema;
+		int c;
+
+		for (c = 3; c <= 6; c++) {
+			unsigned int u = READ_ONCE(per_cpu(walt_rq, c).mid_prev_max_util);
+
+			if (u >= max1) {
+				max2 = max1;
+				max1 = u;
+			} else if (u > max2) {
+				max2 = u;
+			}
+		}
+		if (max2 > 400)
+			max2 = 400;
+		ema = READ_ONCE(walt_mid_top2_ema);
+		if (max2 >= ema)
+			ema = (ema * 7 + max2) >> 3;
+		else
+			ema = (ema * 3 + max2) >> 2;
+		WRITE_ONCE(walt_mid_top2_ema, ema);
+	}
 }
 
 /*
@@ -5994,6 +6025,24 @@ static void android_rvh_schedule(void *unused, struct task_struct *prev,
 		}
 		if (unlikely(next_wts->sync_handoff_enq_ts))
 			next_wts->sync_handoff_enq_ts = 0;
+
+		if (!is_idle_task(prev)) {
+			if (wrq->non_idle_start_ns && wallclock > wrq->non_idle_start_ns)
+				WRITE_ONCE(wrq->non_idle_exec_ns,
+					   wrq->non_idle_exec_ns +
+					   (wallclock - wrq->non_idle_start_ns));
+			WRITE_ONCE(wts->prev_cpu_exec_ns, wrq->non_idle_exec_ns);
+		}
+		wrq->non_idle_start_ns = is_idle_task(next) ? 0 : wallclock;
+		if (wrq->cluster && wrq->cluster->id == 1 &&
+		    walt_fair_task(next) && !(next->flags & PF_KTHREAD)) {
+			unsigned long u = task_util(next);
+
+			if (u > wrq->mid_curr_max_util)
+				wrq->mid_curr_max_util = min_t(unsigned long, u, 1024);
+		}
+
+		walt_prime_mvp_reclaim_on_schedule(prev, next, rq);
 
 		if (!task_on_scx(prev)) {
 			if (!task_is_runnable(prev))

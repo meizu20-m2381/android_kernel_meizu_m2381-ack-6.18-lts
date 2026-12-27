@@ -185,6 +185,7 @@ struct walt_task_struct {
 	/* Adaptive sync handoff learner (RTG hot tasks) */
 	u64				sync_wake_ts;
 	u64				sync_handoff_enq_ts;
+	u64				prev_cpu_exec_ns;
 	pid_t				sync_wake_pid;
 	pid_t				sync_partner_pid;
 	u8				sync_handoff_score;
