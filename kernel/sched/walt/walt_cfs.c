@@ -318,40 +318,6 @@ static inline bool walt_should_reject_fbt_cpu(struct walt_rq *wrq, struct task_s
 	return false;
 }
 
-static inline bool is_mid_a715_cpu(int cpu)
-{
-	return cpu == 3 || cpu == 4;
-}
-
-static inline bool is_mid_a710_cpu(int cpu)
-{
-	return cpu == 5 || cpu == 6;
-}
-
-static inline int walt_mid_core_pref(struct task_struct *p, unsigned long task_util_val)
-{
-	unsigned int base = READ_ONCE(sysctl_sched_mid_prefer_util);
-	unsigned int ema, dyn_heavy, heavy_thresh, light_thresh;
-
-	if (!base)
-		return 0;
-
-	ema = READ_ONCE(walt_mid_top2_ema);
-	dyn_heavy = (ema * 7) >> 3;
-	if (dyn_heavy < base)
-		dyn_heavy = base;
-	else if (dyn_heavy > 250)
-		dyn_heavy = 250;
-
-	heavy_thresh = task_in_related_thread_group(p) ? (dyn_heavy * 4 / 5) : dyn_heavy;
-	if (task_util_val >= heavy_thresh)
-		return 1;
-	light_thresh = min_t(unsigned int, dyn_heavy >> 1, 90);
-	if (task_util_val < light_thresh)
-		return -1;
-	return 0;
-}
-
 bool select_prev_cpu_fastpath(int prev_cpu, int start_cpu, int order_index,
 		struct task_struct *p)
 {
@@ -385,7 +351,7 @@ bool select_prev_cpu_fastpath(int prev_cpu, int start_cpu, int order_index,
 		return false;
 
 	if (valid_prev_cpu && prev_wrq->cluster->id == 1) {
-		int mid_pref = walt_mid_core_pref(p, uclamp_task_util(p));
+		int mid_pref = walt_mid_core_pref(p, task_util(p));
 		bool wrong_tier = (mid_pref > 0 && is_mid_a710_cpu(prev_cpu)) ||
 				  (mid_pref < 0 && is_mid_a715_cpu(prev_cpu));
 
@@ -401,7 +367,7 @@ bool select_prev_cpu_fastpath(int prev_cpu, int start_cpu, int order_index,
 					 (cold_ns ? (intervening_ns >= cold_ns) :
 						    (intervening_ns > 0));
 
-			if (prev_cold || !READ_ONCE(cpu_rq(prev_cpu)->rd->overloaded)) {
+			if (prev_cold) {
 				int start_c = (mid_pref > 0) ? 3 : 5;
 				int end_c = (mid_pref > 0) ? 4 : 6;
 				int c;
@@ -598,7 +564,7 @@ retry:
 				new_util_cuml = cpu_util_cum(i);
 				if (min_exit_latency == idle_exit_latency) {
 					int mid_pref = (cluster_id == 1) ?
-						walt_mid_core_pref(p, min_task_util) : 0;
+						walt_mid_core_pref(p, task_util(p)) : 0;
 
 					if (mid_pref && best_idle_cpu_cluster != -1) {
 						bool cur_pref = (mid_pref > 0) ?
@@ -641,7 +607,7 @@ select_idle_cpu:
 				unsigned int busy_bias = READ_ONCE(sysctl_sched_mid_busy_bias);
 
 				if (busy_bias) {
-					int mid_pref = walt_mid_core_pref(p, min_task_util);
+					int mid_pref = walt_mid_core_pref(p, task_util(p));
 
 					if ((mid_pref > 0 && is_mid_a715_cpu(i)) ||
 					    (mid_pref < 0 && is_mid_a710_cpu(i)))
@@ -673,6 +639,49 @@ select_idle_cpu:
 			target_max_spare_cap = spare_cap;
 			target_nr_rtg_high_prio = walt_nr_rtg_high_prio(i);
 			target_cpu_cluster = i;
+		}
+
+		/*
+		 * If only deep-idle (C4) A710 CPUs are idle in the mid cluster,
+		 * pack non-sensitive light tasks onto a lightly loaded A715
+		 * (nr_running == 1) instead of paying 400us C4 wakeup cost.
+		 */
+		if (cluster_id == 1 && best_idle_cpu_cluster != -1 &&
+		    min_exit_latency > 1 &&
+		    is_mid_a710_cpu(best_idle_cpu_cluster) &&
+		    READ_ONCE(sysctl_sched_mid_prefer_util) &&
+		    !fbt_env->need_idle && !walt_low_latency_task(p) &&
+		    !task_in_related_thread_group(p) && !per_task_boost(p) &&
+		    task_util(p) <= 48) {
+			int c, pack_cpu = -1;
+			unsigned long best_u = ULONG_MAX;
+
+			for (c = 3; c <= 4; c++) {
+				struct rq *crq;
+				struct task_struct *curr;
+				unsigned long new_u;
+
+				if (!cpumask_test_cpu(c, &visit_cpus) ||
+				    !cpu_active(c) || cpu_halted(c) ||
+				    is_reserved(c) || sched_cpu_high_irqload(c))
+					continue;
+				crq = cpu_rq(c);
+				if (crq->nr_running != 1)
+					continue;
+				curr = READ_ONCE(crq->curr);
+				if (!curr || curr == crq->idle ||
+				    !walt_fair_task(curr) ||
+				    walt_low_latency_task(curr) ||
+				    task_util(curr) > 64)
+					continue;
+				new_u = cpu_util_without(c, p) + task_util(p);
+				if (new_u <= 80 && new_u < best_u) {
+					best_u = new_u;
+					pack_cpu = c;
+				}
+			}
+			if (pack_cpu != -1)
+				best_idle_cpu_cluster = pack_cpu;
 		}
 
 		if (best_idle_cpu_cluster != -1)
@@ -1363,7 +1372,10 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 	}
 
 	if (sysctl_sched_sync_hint_enable && sync
-	    && bias_to_this_cpu(p, cpu, start_cpu) && !cpu_halted(cpu)) {
+	    && bias_to_this_cpu(p, cpu, start_cpu) && !cpu_halted(cpu) &&
+	    !(cpu_cluster(cpu)->id > 0 && cpu_cluster(start_cpu)->id == 0 &&
+	      task_util(p) < 40 && !is_rtg && !task_boost &&
+	      !walt_low_latency_task(p))) {
 		if (cpu_cluster(cpu)->sibling_cluster == -1) {
 			best_energy_cpu = cpu;
 			fbt_env.fastpath = SYNC_WAKEUP;

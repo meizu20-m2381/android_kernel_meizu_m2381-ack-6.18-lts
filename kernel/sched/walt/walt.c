@@ -1955,26 +1955,32 @@ static void rollover_cpu_window(struct rq *rq, bool full_window)
 	}
 
 	if (cpu_of(rq) == 1) {
-		unsigned int max1 = 0, max2 = 0, ema;
+		unsigned int max1 = 0, max2 = 0, max3 = 0, cut, ema;
 		int c;
 
 		for (c = 3; c <= 6; c++) {
 			unsigned int u = READ_ONCE(per_cpu(walt_rq, c).mid_prev_max_util);
 
 			if (u >= max1) {
+				max3 = max2;
 				max2 = max1;
 				max1 = u;
-			} else if (u > max2) {
+			} else if (u >= max2) {
+				max3 = max2;
 				max2 = u;
+			} else if (u > max3) {
+				max3 = u;
 			}
 		}
-		if (max2 > 400)
-			max2 = 400;
+		cut = (max2 + max3) >> 1;
+		cut = (cut > 10) ? (cut - 10) : 0;
+		if (cut > 400)
+			cut = 400;
 		ema = READ_ONCE(walt_mid_top2_ema);
-		if (max2 >= ema)
-			ema = (ema * 7 + max2) >> 3;
+		if (cut >= ema)
+			ema = (ema * 7 + cut) >> 3;
 		else
-			ema = (ema * 3 + max2) >> 2;
+			ema = (ema * 3 + cut) >> 2;
 		WRITE_ONCE(walt_mid_top2_ema, ema);
 	}
 }

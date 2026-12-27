@@ -122,6 +122,9 @@ static void walt_rt_energy_aware_wake_cpu(struct task_struct *task, struct cpuma
 	if (soc_feat(SOC_ENABLE_SILVER_RT_SPREAD_BIT) && order_index == 0)
 		end_index = 1;
 
+	bool rt_prefer_a710 = READ_ONCE(sysctl_sched_mid_prefer_util) &&
+		(walt_mid_core_pref(task, task_util(task)) <= 0);
+
 	for (cluster = 0; cluster < num_sched_clusters; cluster++) {
 		bool prev_idle_ok = false;
 		bool prev_lt = true;
@@ -164,6 +167,23 @@ static void walt_rt_energy_aware_wake_cpu(struct task_struct *task, struct cpuma
 			if (lt && !best_cpu_lt)
 				continue;
 
+			if (rt_prefer_a710 && *best_cpu != -1 &&
+			    !(best_cpu_lt ^ lt) &&
+			    cpu_cluster(cpu)->id == 1 &&
+			    available_idle_cpu(cpu) &&
+			    available_idle_cpu(*best_cpu)) {
+				if (is_mid_a710_cpu(*best_cpu) && is_mid_a715_cpu(cpu))
+					continue;
+				if (is_mid_a715_cpu(*best_cpu) && is_mid_a710_cpu(cpu)) {
+					cpu_idle_exit_latency = walt_get_idle_exit_latency(cpu_rq(cpu));
+					if (cpu_idle_exit_latency <= best_idle_exit_latency) {
+						util_cum = cpu_util_cum(cpu);
+						goto select_rt_cpu;
+					}
+					continue;
+				}
+			}
+
 			/*
 			 * Either both are sutilable or unsuitable, load takes
 			 * precedence.
@@ -197,6 +217,7 @@ static void walt_rt_energy_aware_wake_cpu(struct task_struct *task, struct cpuma
 					continue;
 			}
 
+select_rt_cpu:
 			best_idle_exit_latency = cpu_idle_exit_latency;
 			best_cpu_util_cum = util_cum;
 			best_cpu_util = util;

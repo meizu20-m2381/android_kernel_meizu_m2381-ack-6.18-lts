@@ -339,8 +339,8 @@ static int walt_lb_pull_tasks(int dst_cpu, int src_cpu,
 	prefer_small = to_lower ||
 		(!to_higher &&
 		 READ_ONCE(sysctl_sched_mid_prefer_util) &&
-		 (src_cpu == 3 || src_cpu == 4) &&
-		 (dst_cpu == 5 || dst_cpu == 6));
+		 is_mid_a715_cpu(src_cpu) &&
+		 is_mid_a710_cpu(dst_cpu));
 
 	raw_spin_lock_irqsave(&src_rq->__lock, flags);
 

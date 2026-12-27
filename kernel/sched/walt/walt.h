@@ -1116,6 +1116,32 @@ static inline bool task_in_related_thread_group(struct task_struct *p)
 	return (rcu_access_pointer(wts->grp) != NULL);
 }
 
+static inline bool is_mid_a715_cpu(int cpu)
+{
+	return cpu == 3 || cpu == 4;
+}
+
+static inline bool is_mid_a710_cpu(int cpu)
+{
+	return cpu == 5 || cpu == 6;
+}
+
+static inline int walt_mid_core_pref(struct task_struct *p, unsigned long task_util_val)
+{
+	unsigned int cap = READ_ONCE(sysctl_sched_mid_prefer_util);
+	unsigned int dyn_heavy, heavy_thresh;
+
+	if (!cap)
+		return 0;
+
+	dyn_heavy = READ_ONCE(walt_mid_top2_ema);
+	if (dyn_heavy > cap)
+		dyn_heavy = cap;
+
+	heavy_thresh = task_in_related_thread_group(p) ? (dyn_heavy * 4 / 5) : dyn_heavy;
+	return (task_util_val >= heavy_thresh) ? 1 : -1;
+}
+
 bool walt_halt_check_last(int cpu);
 extern struct cpumask __cpu_halt_mask;
 extern struct cpumask __cpu_partial_halt_mask;
