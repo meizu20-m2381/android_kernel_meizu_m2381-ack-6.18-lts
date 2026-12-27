@@ -5991,6 +5991,8 @@ static void android_vh_scheduler_tick(void *unused, struct rq *rq)
 					delta)
 					inform_governor = false;
 			}
+		} else if (last_deactivate_ns) {
+			per_cpu(ipc_deactivate_ns, cpu) = 0;
 		}
 
 		if (inform_governor) {
