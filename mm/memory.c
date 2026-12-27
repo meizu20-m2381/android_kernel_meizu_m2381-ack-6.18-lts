@@ -4421,6 +4421,9 @@ static inline bool should_try_to_free_swap(struct folio *folio,
 	 * user. Try freeing the swapcache to get rid of the swapcache
 	 * reference only in case it's likely that we'll be the exclusive user.
 	 */
+	if (folio_test_dirty(folio))
+		return true;
+
 	return (fault_flags & FAULT_FLAG_WRITE) && !folio_test_ksm(folio) &&
 		folio_ref_count(folio) == (1 + folio_nr_pages(folio));
 }
