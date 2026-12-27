@@ -25,6 +25,7 @@
 #define WATCH_TAG "m2381_watch"
 #define NUM_CLUSTERS 3
 #define NUM_CPUS 8
+#define NUM_CPUSS 4
 
 static bool log_lmh = true;
 module_param(log_lmh, bool, 0644);
@@ -184,10 +185,17 @@ static void read_battery_vi(int *vbat_mv_out, int *ibat_ma_out)
 
 static void diag_work_fn(struct work_struct *work)
 {
-	int t[NUM_CPUS];
-	int t7a, t7b, t7c, tb;
+	static const char * const cpuss_names[NUM_CPUSS] = {
+		"cpuss-0", "cpuss-1", "cpuss-2", "cpuss-3"
+	};
+	int t[NUM_CPUS], cpuss[NUM_CPUSS];
+	int t7a, t7b, t7c, tb, aoss0, ddr;
 	int hot_cpu = 0, hot_temp = -1;
 	int cl_hot_cpu = -1, cl_hot_temp = -1;
+	int cpu_sum = 0, cpu_cnt = 0;
+	int cpuss_sum = 0, cpuss_cnt = 0;
+	int cpuss_avg = -1000, cpu_avg = -1000, trim7_avg = -1000;
+	int tvirt = -1000, tvirt_t7 = -1000;
 	int lmh_cpu, i, cid;
 	int vbat_mv, ibat_ma;
 	int bcl[3], bcl_delta = 0;
@@ -214,6 +222,10 @@ static void diag_work_fn(struct work_struct *work)
 	tb = read_tz_temp_safe("battery");
 
 	for (i = 0; i < NUM_CPUS; i++) {
+		if (t[i] >= 0) {
+			cpu_sum += t[i];
+			cpu_cnt++;
+		}
 		if (t[i] > hot_temp) {
 			hot_temp = t[i];
 			hot_cpu = i;
@@ -222,6 +234,34 @@ static void diag_work_fn(struct work_struct *work)
 
 	if (lmh_cpu < 0 && hot_temp < READ_ONCE(temp_thresh_mc))
 		return;
+
+	/* Substrate / package reference TSENS zones for T_virt calibration */
+	for (i = 0; i < NUM_CPUSS; i++) {
+		cpuss[i] = read_tz_temp_safe(cpuss_names[i]);
+		if (cpuss[i] >= 0) {
+			cpuss_sum += cpuss[i];
+			cpuss_cnt++;
+		} else {
+			cpuss[i] = -1000;
+		}
+	}
+	aoss0 = read_tz_temp_safe("aoss-0");
+	if (aoss0 < 0)
+		aoss0 = -1000;
+	ddr = read_tz_temp_safe("ddr");
+	if (ddr < 0)
+		ddr = -1000;
+
+	if (cpuss_cnt > 0)
+		cpuss_avg = cpuss_sum / cpuss_cnt;
+	if (cpu_cnt > 0)
+		cpu_avg = cpu_sum / cpu_cnt;
+	if (cpu_cnt > 1 && hot_temp >= 0)
+		trim7_avg = (cpu_sum - hot_temp) / (cpu_cnt - 1);
+	if (cpuss_avg >= 0 && cpu_avg >= 0)
+		tvirt = (cpuss_avg + cpu_avg) / 2;
+	if (cpuss_avg >= 0 && trim7_avg >= 0)
+		tvirt_t7 = (cpuss_avg + trim7_avg) / 2;
 
 	read_battery_vi(&vbat_mv, &ibat_ma);
 
@@ -272,21 +312,31 @@ static void diag_work_fn(struct work_struct *work)
 		else
 			cause = sw_cap ? "CUR/DROOP+SW_CAP" : "CUR/DROOP";
 
-		pr_info(WATCH_TAG ": [LMH DIAG] trig=c%d suspect=%s hot=c%d:%dC | req=%u/%u/%u sw_max=%u/%u/%u hw3=%u hw7=%uMHz | vbat=%dmV ibat=%dmA bcl=%d/%d/%d(+%d) | temp(C)=c0:%d c1:%d c2:%d c3:%d c4:%d c5:%d c6:%d c7:%d batt:%d.%d\n",
+		pr_info(WATCH_TAG ": [LMH DIAG] trig=c%d suspect=%s hot=c%d:%dC | req=%u/%u/%u sw_max=%u/%u/%u hw3=%u hw7=%uMHz | vbat=%dmV ibat=%dmA bcl=%d/%d/%d(+%d) | temp(C)=c0:%d c1:%d c2:%d c3:%d c4:%d c5:%d c6:%d c7:%d batt:%d.%d | cpuss(C)=%d/%d/%d/%d(avg:%d.%d) virt=%d.%d(t7:%d.%d) aoss0=%d ddr=%d\n",
 			lmh_cpu, cause, cl_hot_cpu, cl_hot_temp / 1000,
 			r0, r3, r7, cap0, cap3, cap7, hw3, hw7,
 			vbat_mv, ibat_ma, bcl[0], bcl[1], bcl[2], bcl_delta,
 			t[0] / 1000, t[1] / 1000, t[2] / 1000, t[3] / 1000,
 			t[4] / 1000, t[5] / 1000, t[6] / 1000, t[7] / 1000,
-			tb / 1000, abs(tb % 1000) / 100);
+			tb / 1000, abs(tb % 1000) / 100,
+			cpuss[0] / 1000, cpuss[1] / 1000, cpuss[2] / 1000, cpuss[3] / 1000,
+			cpuss_avg / 1000, abs(cpuss_avg % 1000) / 100,
+			tvirt / 1000, abs(tvirt % 1000) / 100,
+			tvirt_t7 / 1000, abs(tvirt_t7 % 1000) / 100,
+			aoss0 / 1000, ddr / 1000);
 	} else {
-		pr_info(WATCH_TAG ": [THERM] hot=c%d:%dC | req=%u/%u/%u sw_max=%u/%u/%u hw3=%u hw7=%uMHz | vbat=%dmV ibat=%dmA bcl=%d/%d/%d(+%d) | temp(C)=c0:%d c1:%d c2:%d c3:%d c4:%d c5:%d c6:%d c7:%d batt:%d.%d\n",
+		pr_info(WATCH_TAG ": [THERM] hot=c%d:%dC | req=%u/%u/%u sw_max=%u/%u/%u hw3=%u hw7=%uMHz | vbat=%dmV ibat=%dmA bcl=%d/%d/%d(+%d) | temp(C)=c0:%d c1:%d c2:%d c3:%d c4:%d c5:%d c6:%d c7:%d batt:%d.%d | cpuss(C)=%d/%d/%d/%d(avg:%d.%d) virt=%d.%d(t7:%d.%d) aoss0=%d ddr=%d\n",
 			hot_cpu, hot_temp / 1000,
 			r0, r3, r7, cap0, cap3, cap7, hw3, hw7,
 			vbat_mv, ibat_ma, bcl[0], bcl[1], bcl[2], bcl_delta,
 			t[0] / 1000, t[1] / 1000, t[2] / 1000, t[3] / 1000,
 			t[4] / 1000, t[5] / 1000, t[6] / 1000, t[7] / 1000,
-			tb / 1000, abs(tb % 1000) / 100);
+			tb / 1000, abs(tb % 1000) / 100,
+			cpuss[0] / 1000, cpuss[1] / 1000, cpuss[2] / 1000, cpuss[3] / 1000,
+			cpuss_avg / 1000, abs(cpuss_avg % 1000) / 100,
+			tvirt / 1000, abs(tvirt % 1000) / 100,
+			tvirt_t7 / 1000, abs(tvirt_t7 % 1000) / 100,
+			aoss0 / 1000, ddr / 1000);
 	}
 }
 
@@ -416,8 +466,8 @@ static void probe_thermal_temp(void *data, struct thermal_zone_device *tz)
 	if (!type)
 		return;
 
-	if (!strncmp(type, "cpu-", 4) || !strcmp(type, "battery") ||
-	    strstr(type, "bcl"))
+	if (!strncmp(type, "cpu-", 4) || !strncmp(type, "cpuss-", 6) ||
+	    !strcmp(type, "battery") || strstr(type, "bcl"))
 		maybe_schedule_periodic_diag();
 }
 
