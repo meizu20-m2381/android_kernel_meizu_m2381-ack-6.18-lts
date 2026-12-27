@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * m2381_perf_watch.c - Event-driven LMH / SmartFreq / Thermal dmesg monitor
+ * m2381_perf_watch.c - Event-driven LMH / SmartFreq / Thermal / BCL monitor
  *
  * Optional loadable kernel module for Meizu 20 (SM8550, ACK 6.18).
  * Zero overhead when unloaded; attaches to kernel tracepoints on insmod
- * and logs state transitions to dmesg.
+ * and logs state transitions + root-cause attribution to dmesg.
  */
 
 #include <linux/arch_topology.h>
@@ -15,6 +15,7 @@
 #include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/percpu.h>
+#include <linux/power_supply.h>
 #include <linux/ratelimit.h>
 #include <linux/string.h>
 #include <linux/thermal.h>
@@ -23,6 +24,7 @@
 
 #define WATCH_TAG "m2381_watch"
 #define NUM_CLUSTERS 3
+#define NUM_CPUS 8
 
 static bool log_lmh = true;
 module_param(log_lmh, bool, 0644);
@@ -38,15 +40,23 @@ MODULE_PARM_DESC(log_uncap, "Log SmartFreq sched_freq_uncap state transitions");
 
 static bool log_temp = true;
 module_param(log_temp, bool, 0644);
-MODULE_PARM_DESC(log_temp, "Log CPU/battery thermal + live LMH freq snapshot");
+MODULE_PARM_DESC(log_temp, "Log 8-core thermal + BCL + live LMH freq snapshots");
 
 static int temp_thresh_mc = 80000;
 module_param(temp_thresh_mc, int, 0644);
-MODULE_PARM_DESC(temp_thresh_mc, "Minimum max-CPU temp (mC) to log thermal snapshot");
+MODULE_PARM_DESC(temp_thresh_mc, "Minimum max-CPU temp (mC) for periodic thermal log");
+
+static int lmh_therm_mc = 88000;
+module_param(lmh_therm_mc, int, 0644);
+MODULE_PARM_DESC(lmh_therm_mc, "Cluster temp threshold (mC) to classify LMH as THERM vs CUR/DROOP");
+
+static int bcl_vbat_mv = 3400;
+module_param(bcl_vbat_mv, int, 0644);
+MODULE_PARM_DESC(bcl_vbat_mv, "Battery voltage threshold (mV) to flag BCL droop");
 
 static unsigned int temp_interval_ms = 1000;
 module_param(temp_interval_ms, uint, 0644);
-MODULE_PARM_DESC(temp_interval_ms, "Minimum interval (ms) between thermal snapshots");
+MODULE_PARM_DESC(temp_interval_ms, "Minimum interval (ms) between periodic thermal snapshots");
 
 /* Tracepoint handles discovered at init */
 static struct tracepoint *tp_hw_pressure;
@@ -67,10 +77,13 @@ static u32 last_uncap_reasons[NUM_CLUSTERS];
 static u32 last_uncap_active[NUM_CLUSTERS];
 static int last_uncap_max_rsn[NUM_CLUSTERS] = { -1, -1, -1 };
 
-/* Deferred work for sleeping thermal_zone_get_temp() & cpufreq_get() reads */
-static struct work_struct temp_work;
-static atomic64_t last_temp_sched_ns;
-static atomic_t force_temp_log;
+/* Previous BCL thermal zone readings to detect new trips */
+static int prev_bcl[3] = { -1, -1, -1 };
+
+/* Deferred work for sleeping thermal / power_supply / cpufreq_get reads */
+static struct work_struct diag_work;
+static atomic64_t last_periodic_ns;
+static atomic_t pending_lmh_cpu; /* -1: periodic/none, >=0: CPU that entered LMH */
 
 static int cpu_to_cluster(int cpu)
 {
@@ -86,6 +99,22 @@ static unsigned int read_req_mhz(int cpu)
 	struct cpufreq_policy *pol = cpufreq_cpu_get_raw(cpu);
 
 	return pol ? READ_ONCE(pol->cur) / 1000 : 0;
+}
+
+static unsigned int read_sw_max_mhz(int cpu)
+{
+	struct cpufreq_policy *pol = cpufreq_cpu_get_raw(cpu);
+
+	return pol ? READ_ONCE(pol->max) / 1000 : 0;
+}
+
+static bool is_sw_capped(int cpu)
+{
+	struct cpufreq_policy *pol = cpufreq_cpu_get_raw(cpu);
+
+	if (!pol)
+		return false;
+	return READ_ONCE(pol->max) < pol->cpuinfo.max_freq;
 }
 
 static unsigned int hw_pressure_to_mhz(int cpu, unsigned long pressure)
@@ -117,41 +146,159 @@ static int read_tz_temp_safe(const char *name)
 	return temp;
 }
 
-static void temp_work_fn(struct work_struct *work)
+static int read_bcl_level(int lvl)
 {
-	int t0, t3, t5, t7, tb, tmax;
-	unsigned int r0, r3, r7, hw3, hw7;
-	bool forced;
+	static const char * const primary[3] = {
+		"pm8550b-bcl-lvl0", "pm8550b-bcl-lvl1", "pm8550b-bcl-lvl2"
+	};
+	static const char * const fallback[3] = {
+		"bcl-lvl0", "bcl-lvl1", "bcl-lvl2"
+	};
+	int val;
 
-	if (!READ_ONCE(log_temp))
+	val = read_tz_temp_safe(primary[lvl]);
+	if (val >= 0)
+		return val;
+	return read_tz_temp_safe(fallback[lvl]);
+}
+
+static void read_battery_vi(int *vbat_mv_out, int *ibat_ma_out)
+{
+	struct power_supply *psy;
+	union power_supply_propval val;
+
+	*vbat_mv_out = -1;
+	*ibat_ma_out = 0;
+
+	psy = power_supply_get_by_name("battery");
+	if (!psy)
 		return;
 
-	forced = atomic_xchg(&force_temp_log, 0) != 0;
+	if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val))
+		*vbat_mv_out = val.intval / 1000;
+	if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_CURRENT_NOW, &val))
+		*ibat_ma_out = val.intval / 1000;
 
-	t0 = read_tz_temp_safe("cpu-0-0");
-	t3 = read_tz_temp_safe("cpu-1-0");
-	t5 = read_tz_temp_safe("cpu-1-4");
-	t7 = read_tz_temp_safe("cpu-1-8");
+	power_supply_put(psy);
+}
+
+static void diag_work_fn(struct work_struct *work)
+{
+	int t[NUM_CPUS];
+	int t7a, t7b, t7c, tb;
+	int hot_cpu = 0, hot_temp = -1;
+	int cl_hot_cpu = -1, cl_hot_temp = -1;
+	int lmh_cpu, i, cid;
+	int vbat_mv, ibat_ma;
+	int bcl[3], bcl_delta = 0;
+	unsigned int r0, r3, r7, cap0, cap3, cap7, hw3, hw7;
+	const char *cause = "PERIODIC";
+	bool sw_cap = false;
+
+	lmh_cpu = atomic_xchg(&pending_lmh_cpu, -1);
+	if (lmh_cpu < 0 && !READ_ONCE(log_temp))
+		return;
+
+	/* Exact SM8550 (Kalama) per-core TSENS zones */
+	t[0] = read_tz_temp_safe("cpu-0-0");
+	t[1] = read_tz_temp_safe("cpu-0-1");
+	t[2] = read_tz_temp_safe("cpu-0-2");
+	t[3] = read_tz_temp_safe("cpu-1-0");
+	t[4] = read_tz_temp_safe("cpu-1-2");
+	t[5] = read_tz_temp_safe("cpu-1-4");
+	t[6] = read_tz_temp_safe("cpu-1-6");
+	t7a = read_tz_temp_safe("cpu-1-8");
+	t7b = read_tz_temp_safe("cpu-1-9");
+	t7c = read_tz_temp_safe("cpu-1-10");
+	t[7] = max(t7a, max(t7b, t7c));
 	tb = read_tz_temp_safe("battery");
 
-	tmax = max(max(t0, t3), max(t5, t7));
-	if (!forced && tmax < READ_ONCE(temp_thresh_mc))
+	for (i = 0; i < NUM_CPUS; i++) {
+		if (t[i] > hot_temp) {
+			hot_temp = t[i];
+			hot_cpu = i;
+		}
+	}
+
+	if (lmh_cpu < 0 && hot_temp < READ_ONCE(temp_thresh_mc))
 		return;
+
+	read_battery_vi(&vbat_mv, &ibat_ma);
+
+	for (i = 0; i < 3; i++) {
+		bcl[i] = read_bcl_level(i);
+		if (bcl[i] >= 0) {
+			if (prev_bcl[i] >= 0 && bcl[i] > prev_bcl[i])
+				bcl_delta += (bcl[i] - prev_bcl[i]);
+			prev_bcl[i] = bcl[i];
+		}
+	}
 
 	r0 = read_req_mhz(0);
 	r3 = read_req_mhz(3);
 	r7 = read_req_mhz(7);
+	cap0 = read_sw_max_mhz(0);
+	cap3 = read_sw_max_mhz(3);
+	cap7 = read_sw_max_mhz(7);
+
 	/* cpufreq_get() invokes qcom_cpufreq_hw_get() -> live LMH register */
 	hw3 = cpufreq_get(3) / 1000;
 	hw7 = cpufreq_get(7) / 1000;
 
-	pr_info(WATCH_TAG ": [THERM] temp(C)=c0:%d c3:%d c5:%d c7:%d batt:%d.%d | req=%u/%u/%u hw3=%u hw7=%u MHz\n",
-		t0 / 1000, t3 / 1000, t5 / 1000, t7 / 1000,
-		tb / 1000, abs(tb % 1000) / 100,
-		r0, r3, r7, hw3, hw7);
+	if (lmh_cpu >= 0) {
+		cid = cpu_to_cluster(lmh_cpu);
+		if (cid == 1) {
+			for (i = 3; i <= 6; i++) {
+				if (t[i] > cl_hot_temp) {
+					cl_hot_temp = t[i];
+					cl_hot_cpu = i;
+				}
+			}
+			sw_cap = is_sw_capped(3);
+		} else if (cid == 2) {
+			cl_hot_cpu = 7;
+			cl_hot_temp = t[7];
+			sw_cap = is_sw_capped(7);
+		} else {
+			cl_hot_cpu = hot_cpu;
+			cl_hot_temp = hot_temp;
+			sw_cap = is_sw_capped(0);
+		}
+
+		if (bcl_delta > 0 || (vbat_mv > 0 && vbat_mv < READ_ONCE(bcl_vbat_mv)))
+			cause = sw_cap ? "BCL+SW_CAP" : "BCL";
+		else if (cl_hot_temp >= READ_ONCE(lmh_therm_mc))
+			cause = sw_cap ? "THERM+SW_CAP" : "THERM";
+		else
+			cause = sw_cap ? "CUR/DROOP+SW_CAP" : "CUR/DROOP";
+
+		pr_info(WATCH_TAG ": [LMH DIAG] trig=c%d suspect=%s hot=c%d:%dC | req=%u/%u/%u sw_max=%u/%u/%u hw3=%u hw7=%uMHz | vbat=%dmV ibat=%dmA bcl=%d/%d/%d(+%d) | temp(C)=c0:%d c1:%d c2:%d c3:%d c4:%d c5:%d c6:%d c7:%d batt:%d.%d\n",
+			lmh_cpu, cause, cl_hot_cpu, cl_hot_temp / 1000,
+			r0, r3, r7, cap0, cap3, cap7, hw3, hw7,
+			vbat_mv, ibat_ma, bcl[0], bcl[1], bcl[2], bcl_delta,
+			t[0] / 1000, t[1] / 1000, t[2] / 1000, t[3] / 1000,
+			t[4] / 1000, t[5] / 1000, t[6] / 1000, t[7] / 1000,
+			tb / 1000, abs(tb % 1000) / 100);
+	} else {
+		pr_info(WATCH_TAG ": [THERM] hot=c%d:%dC | req=%u/%u/%u sw_max=%u/%u/%u hw3=%u hw7=%uMHz | vbat=%dmV ibat=%dmA bcl=%d/%d/%d(+%d) | temp(C)=c0:%d c1:%d c2:%d c3:%d c4:%d c5:%d c6:%d c7:%d batt:%d.%d\n",
+			hot_cpu, hot_temp / 1000,
+			r0, r3, r7, cap0, cap3, cap7, hw3, hw7,
+			vbat_mv, ibat_ma, bcl[0], bcl[1], bcl[2], bcl_delta,
+			t[0] / 1000, t[1] / 1000, t[2] / 1000, t[3] / 1000,
+			t[4] / 1000, t[5] / 1000, t[6] / 1000, t[7] / 1000,
+			tb / 1000, abs(tb % 1000) / 100);
+	}
 }
 
-static void maybe_schedule_temp_work(bool force)
+static void schedule_lmh_diag(int cpu)
+{
+	if (!READ_ONCE(log_temp))
+		return;
+	atomic_set(&pending_lmh_cpu, cpu);
+	schedule_work(&diag_work);
+}
+
+static void maybe_schedule_periodic_diag(void)
 {
 	u64 now, prev, min_ns;
 
@@ -160,16 +307,13 @@ static void maybe_schedule_temp_work(bool force)
 
 	now = ktime_get_ns();
 	min_ns = (u64)READ_ONCE(temp_interval_ms) * NSEC_PER_MSEC;
-	prev = atomic64_read(&last_temp_sched_ns);
+	prev = atomic64_read(&last_periodic_ns);
 
-	if (!force && (now - prev) < min_ns)
+	if ((now - prev) < min_ns)
 		return;
 
-	if (force)
-		atomic_set(&force_temp_log, 1);
-
-	if (atomic64_cmpxchg(&last_temp_sched_ns, prev, now) == prev)
-		schedule_work(&temp_work);
+	if (atomic64_cmpxchg(&last_periodic_ns, prev, now) == prev)
+		schedule_work(&diag_work);
 }
 
 static void probe_hw_pressure(void *data, int cpu, unsigned long pressure)
@@ -191,10 +335,11 @@ static void probe_hw_pressure(void *data, int cpu, unsigned long pressure)
 			lmh_enter_ns[cid] = now;
 			lmh_min_mhz[cid] = hw_mhz;
 			lmh_last_press[cid] = pressure;
-			pr_info(WATCH_TAG ": [LMH ENTER] c%d hw~%uMHz (press=%lu) req=%u/%u/%uMHz\n",
+			pr_info(WATCH_TAG ": [LMH ENTER] c%d hw~%uMHz (press=%lu) req=%u/%u/%uMHz sw_max=%u/%u/%uMHz\n",
 				cpu, hw_mhz, pressure,
-				read_req_mhz(0), read_req_mhz(3), read_req_mhz(7));
-			maybe_schedule_temp_work(true);
+				read_req_mhz(0), read_req_mhz(3), read_req_mhz(7),
+				read_sw_max_mhz(0), read_sw_max_mhz(3), read_sw_max_mhz(7));
+			schedule_lmh_diag(cpu);
 		} else if (pressure != lmh_last_press[cid]) {
 			lmh_last_press[cid] = pressure;
 			if (hw_mhz < lmh_min_mhz[cid])
@@ -208,8 +353,9 @@ static void probe_hw_pressure(void *data, int cpu, unsigned long pressure)
 
 		lmh_active[cid] = false;
 		lmh_last_press[cid] = 0;
-		pr_info(WATCH_TAG ": [LMH EXIT]  c%d dur=%llums min_hw~%uMHz req=%u/%u/%uMHz\n",
-			cpu, dur_ms, lmh_min_mhz[cid],
+		pr_info(WATCH_TAG ": [LMH EXIT]  c%d dur=%llums%s min_hw~%uMHz req=%u/%u/%uMHz\n",
+			cpu, dur_ms, (dur_ms < 20) ? "(short_droop)" : "",
+			lmh_min_mhz[cid],
 			read_req_mhz(0), read_req_mhz(3), read_req_mhz(7));
 	}
 }
@@ -270,8 +416,9 @@ static void probe_thermal_temp(void *data, struct thermal_zone_device *tz)
 	if (!type)
 		return;
 
-	if (!strncmp(type, "cpu-", 4) || !strcmp(type, "battery"))
-		maybe_schedule_temp_work(false);
+	if (!strncmp(type, "cpu-", 4) || !strcmp(type, "battery") ||
+	    strstr(type, "bcl"))
+		maybe_schedule_periodic_diag();
 }
 
 static void lookup_tracepoints(struct tracepoint *tp, void *priv)
@@ -290,9 +437,9 @@ static int __init m2381_perf_watch_init(void)
 {
 	int ret = 0, hooked = 0;
 
-	INIT_WORK(&temp_work, temp_work_fn);
-	atomic64_set(&last_temp_sched_ns, 0);
-	atomic_set(&force_temp_log, 0);
+	INIT_WORK(&diag_work, diag_work_fn);
+	atomic64_set(&last_periodic_ns, 0);
+	atomic_set(&pending_lmh_cpu, -1);
 
 	for_each_kernel_tracepoint(lookup_tracepoints, NULL);
 
@@ -356,7 +503,7 @@ static void __exit m2381_perf_watch_exit(void)
 					    probe_thermal_temp, NULL);
 
 	tracepoint_synchronize_unregister();
-	cancel_work_sync(&temp_work);
+	cancel_work_sync(&diag_work);
 	pr_info(WATCH_TAG ": unloaded\n");
 }
 
@@ -365,4 +512,4 @@ module_exit(m2381_perf_watch_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("m2381");
-MODULE_DESCRIPTION("Event-driven LMH, SmartFreq, and Thermal dmesg monitor");
+MODULE_DESCRIPTION("Event-driven LMH, SmartFreq, Thermal, and BCL dmesg monitor");
