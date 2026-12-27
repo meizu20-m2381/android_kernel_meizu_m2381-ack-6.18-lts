@@ -4,6 +4,7 @@
  * Cooling devices sharing CPUs must preserve each other's thermal votes.
  */
 #include <linux/cpu.h>
+#include <linux/cpufreq.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -11,6 +12,7 @@
 #include <linux/thermal.h>
 #include <linux/thermal_pause.h>
 #include <linux/workqueue.h>
+#include "../thermal_core.h"
 
 struct pause_cdev {
 	cpumask_t cpus;
@@ -42,6 +44,51 @@ const struct cpumask *thermal_paused_cpumask(void)
 }
 EXPORT_SYMBOL_GPL(thermal_paused_cpumask);
 
+static unsigned int read_cpu_freq_mhz(unsigned int cpu)
+{
+	struct cpufreq_policy *pol = cpufreq_cpu_get_raw(cpu);
+
+	return pol ? READ_ONCE(pol->cur) / 1000 : 0;
+}
+
+static int read_tz_mc(const char *name)
+{
+	struct thermal_zone_device *tz = thermal_zone_get_zone_by_name(name);
+
+	if (IS_ERR(tz))
+		return THERMAL_TEMP_INVALID;
+	return READ_ONCE(tz->temperature);
+}
+
+static void log_thermal_pause_state(bool pause, const cpumask_t *change,
+				    unsigned int f0, unsigned int f3,
+				    unsigned int f7)
+{
+	if (!pause) {
+		pr_info_ratelimited("thermal_pause: resume cpus=%*pbl\n",
+				    cpumask_pr_args(change));
+		return;
+	}
+
+	{
+		int t0 = read_tz_mc("cpu-0-0"), t1 = read_tz_mc("cpu-0-1"),
+		    t2 = read_tz_mc("cpu-0-2");
+		int t3 = read_tz_mc("cpu-1-0"), t4 = read_tz_mc("cpu-1-2"),
+		    t5 = read_tz_mc("cpu-1-4"), t6 = read_tz_mc("cpu-1-6");
+		int t7a = read_tz_mc("cpu-1-8"), t7b = read_tz_mc("cpu-1-9"),
+		    t7c = read_tz_mc("cpu-1-10");
+		int t7 = max(t7a, max(t7b, t7c));
+		int tb = read_tz_mc("battery");
+
+		pr_info_ratelimited(
+			"thermal_pause: pause cpus=%*pbl freq(MHz)=%u/%u/%u temp(C)=c0:%d c1:%d c2:%d c3:%d c4:%d c5:%d c6:%d c7:%d batt:%d.%d\n",
+			cpumask_pr_args(change), f0, f3, f7,
+			t0 / 1000, t1 / 1000, t2 / 1000, t3 / 1000,
+			t4 / 1000, t5 / 1000, t6 / 1000, t7 / 1000,
+			tb / 1000, abs(tb % 1000) / 100);
+	}
+}
+
 static int apply_pause(struct pause_cdev *pc)
 {
 	cpumask_t change, request;
@@ -58,11 +105,16 @@ static int apply_pause(struct pause_cdev *pc)
 			cpumask_set_cpu(cpu, &change);
 
 	if (!cpumask_empty(&change)) {
+		unsigned int f0 = pause ? read_cpu_freq_mhz(0) : 0;
+		unsigned int f3 = pause ? read_cpu_freq_mhz(3) : 0;
+		unsigned int f7 = pause ? read_cpu_freq_mhz(7) : 0;
+
 		cpumask_copy(&request, &change);
 		ret = pause ? walt_pause_cpus(&request, PAUSE_THERMAL) :
 			      walt_resume_cpus(&request, PAUSE_THERMAL);
 		if (ret)
 			return ret;
+		log_thermal_pause_state(pause, &change, f0, f3, f7);
 	}
 	for_each_cpu(cpu, &pc->cpus) {
 		if (pause)
