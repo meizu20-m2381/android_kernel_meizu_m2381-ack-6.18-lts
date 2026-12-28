@@ -3165,9 +3165,6 @@ static bool kcompactd_node_suitable(pg_data_t *pgdat)
 		if (!can_compact)
 			continue;
 
-		if (compaction_deferred(zone, pgdat->kcompactd_max_order))
-			continue;
-
 		ret = compaction_suit_allocation_order(zone,
 				pgdat->kcompactd_max_order,
 				highest_zoneidx, alloc_flags,

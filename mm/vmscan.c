@@ -8019,9 +8019,10 @@ void wakeup_kswapd(struct zone *zone, gfp_t gfp_flags, int order,
 	 */
 	if (!defrag_mode && order > PAGE_ALLOC_COSTLY_ORDER &&
 	    !(gfp_flags & (__GFP_DIRECT_RECLAIM | __GFP_HIGH))) {
-		wakeup_kcompactd(pgdat, order, highest_zoneidx);
-		if (pgdat_order0_compact_ready(pgdat, order, highest_zoneidx))
+		if (pgdat_order0_compact_ready(pgdat, order, highest_zoneidx)) {
+			wakeup_kcompactd(pgdat, order, highest_zoneidx);
 			return;
+		}
 		order = 0;
 	}
 #endif
