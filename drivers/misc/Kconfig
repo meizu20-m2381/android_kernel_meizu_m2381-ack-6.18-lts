@@ -695,11 +695,4 @@ config M2381_PERF_WATCH
 	  WALT SmartFreq, and thermal tracepoints on insmod and logs state
 	  transitions to dmesg. Zero overhead when unloaded.
 
-config M2381_BURST_CAP
-	tristate "Meizu 20 (M2381) substrate-modulated proactive OPP burst cap"
-	depends on THERMAL && CPU_FREQ
-	help
-	  Optional loadable kernel module that applies substrate-modulated
-	  FREQ_QOS_MAX OPP step-down caps on insmod. Zero overhead when unloaded.
-
 endmenu

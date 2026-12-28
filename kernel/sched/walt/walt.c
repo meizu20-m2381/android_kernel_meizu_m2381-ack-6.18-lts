@@ -23,6 +23,7 @@
 #include <trace/hooks/power.h>
 #include <trace/events/power.h>
 #include "walt.h"
+#include <linux/m2381_thermal_hint.h>
 #include "trace.h"
 #include "sysctl_walt_stats.h"
 
@@ -774,6 +775,7 @@ __cpu_util_freq_walt(int cpu, struct walt_cpu_load *walt_load, unsigned int *rea
 	 * of the cpu in the last window
 	 */
 	wrq->util = util;
+	m2381_thint_update_util(cpu, (u32)util);
 
 	if (walt_load) {
 		u64 nl = wrq->nt_prev_runnable_sum +
@@ -5812,6 +5814,7 @@ static unsigned long calculate_ipc(int cpu)
 		ipc = (delta_intr * 100) / delta_cycl;
 
 	per_cpu(ipc_cnt, cpu) = ipc;
+	m2381_thint_update_ipc(cpu, (u32)ipc);
 	per_cpu(last_ipc_update, cpu) = cpu_rq(cpu)->clock;
 	trace_ipc_update(cpu, per_cpu(cycle_cnt, cpu), per_cpu(intr_cnt, cpu),
 			 per_cpu(ipc_cnt, cpu), per_cpu(last_ipc_update, cpu),

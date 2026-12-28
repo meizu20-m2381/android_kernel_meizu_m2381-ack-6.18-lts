@@ -249,6 +249,7 @@ unsigned int cpufreq_cpu_predict_peer_freq(unsigned int cpu,
 					   int *peer_cpu);
 void cpufreq_notify_real_freq_change(struct cpufreq_policy *policy,
 				     unsigned int real_freq);
+bool cpufreq_cur_freq_clamp_enabled(void);
 unsigned int cpufreq_quick_get_max(unsigned int cpu);
 unsigned int cpufreq_get_hw_max_freq(unsigned int cpu);
 void disable_cpufreq(void);
@@ -274,6 +275,10 @@ static inline unsigned long cpufreq_get_pressure(int cpu)
 static inline unsigned int cpufreq_get(unsigned int cpu)
 {
 	return 0;
+}
+static inline bool cpufreq_cur_freq_clamp_enabled(void)
+{
+	return true;
 }
 static inline unsigned int cpufreq_quick_get(unsigned int cpu)
 {

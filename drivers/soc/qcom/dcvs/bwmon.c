@@ -28,6 +28,7 @@
 #include <soc/qcom/dcvs.h>
 #include <trace/hooks/sched.h>
 #include "bwmon.h"
+#include <linux/m2381_thermal_hint.h>
 #include "trace-dcvs.h"
 
 static LIST_HEAD(hwmon_list);
@@ -554,6 +555,11 @@ static int __bw_hwmon_sw_sample_end(struct bw_hwmon *hwmon)
 				us,
 				wake);
 
+	if (hwmon->dcvs_hw == DCVS_DDR)
+		m2381_thint_update_bw_ddr((u32)mbps);
+	else if (hwmon->dcvs_hw == DCVS_LLCC)
+		m2381_thint_update_bw_llcc((u32)mbps);
+
 	return wake;
 }
 
@@ -585,6 +591,11 @@ static int __bw_hwmon_hw_sample_end(struct bw_hwmon *hwmon)
 				mbps,
 				node->sample_ms * USEC_PER_MSEC,
 				wake);
+
+	if (hwmon->dcvs_hw == DCVS_DDR)
+		m2381_thint_update_bw_ddr((u32)mbps);
+	else if (hwmon->dcvs_hw == DCVS_LLCC)
+		m2381_thint_update_bw_llcc((u32)mbps);
 
 	return 1;
 }

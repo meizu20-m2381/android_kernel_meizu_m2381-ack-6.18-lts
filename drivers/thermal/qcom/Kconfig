@@ -50,3 +50,11 @@ config QTI_CPU_PAUSE_COOLING_DEVICE
 config QTI_THERMAL_LIMITS_DCVS
 	tristate "Qualcomm firmware LMh current-sense references"
 	depends on OF && REGULATOR
+
+config M2381_BURST_CAP
+	bool "Meizu 20 (M2381) dual-channel proactive thermal burst cap"
+	depends on THERMAL && CPU_FREQ
+	help
+	  Built-in dual-channel proactive thermal cap driver for Meizu 20
+	  (SM8550 / Kalama), combining a 4-zone substrate-modulated negative
+	  feedback loop with lockless WALT/bwmon disturbance feedforward.

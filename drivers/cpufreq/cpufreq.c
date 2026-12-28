@@ -212,6 +212,11 @@ static unsigned int cpufreq_clamp_cur_for_display(struct cpufreq_policy *policy,
 	return freq;
 }
 
+bool cpufreq_cur_freq_clamp_enabled(void)
+{
+	return READ_ONCE(cur_freq_clamp_to_max);
+}
+
 struct kobject *get_governor_parent_kobj(struct cpufreq_policy *policy)
 {
 	if (have_governor_per_policy())
