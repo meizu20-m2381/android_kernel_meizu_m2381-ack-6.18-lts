@@ -513,6 +513,9 @@ static void qcom_pmu_idle_enter_notif(void *unused, int *state,
 	int i, cnt = 0;
 	unsigned long flags;
 
+	if (*state < 0)
+		return;
+
 	spin_lock_irqsave(&cpu_data->read_lock, flags);
 	if (cpu_data->is_idle || cpu_data->is_hp || cpu_data->is_pc) {
 		spin_unlock_irqrestore(&cpu_data->read_lock, flags);
@@ -542,8 +545,11 @@ static void qcom_pmu_idle_exit_notif(void *unused, int state,
 				     struct cpuidle_device *dev)
 {
 	struct cpu_data *cpu_data = per_cpu(cpu_ev_data, dev->cpu);
+	unsigned long flags;
 
+	spin_lock_irqsave(&cpu_data->read_lock, flags);
 	cpu_data->is_idle = false;
+	spin_unlock_irqrestore(&cpu_data->read_lock, flags);
 }
 
 static int memlat_pm_notif(struct notifier_block *nb, unsigned long action,
@@ -566,10 +572,17 @@ static int memlat_pm_notif(struct notifier_block *nb, unsigned long action,
 		return NOTIFY_OK;
 	}
 
-	if (action == CPU_PM_EXIT) {
+	switch (action) {
+	case CPU_PM_EXIT:
+	case CPU_PM_ENTER_FAILED:
 		if (pmu_base)
 			writel_relaxed(0, &base->valid);
 		cpu_data->is_pc = false;
+		spin_unlock_irqrestore(&cpu_data->read_lock, flags);
+		return NOTIFY_OK;
+	case CPU_PM_ENTER:
+		break;
+	default:
 		spin_unlock_irqrestore(&cpu_data->read_lock, flags);
 		return NOTIFY_OK;
 	}
