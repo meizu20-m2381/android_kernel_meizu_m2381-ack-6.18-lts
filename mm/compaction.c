@@ -1945,6 +1945,8 @@ static int sysctl_compact_unevictable_allowed __read_mostly = CONFIG_COMPACT_UNE
  * background. It takes values in the range [0, 100].
  */
 static unsigned int __read_mostly sysctl_compaction_proactiveness = 20;
+static unsigned int __read_mostly sysctl_compaction_proactiveness_order = 4;
+static const unsigned int sysctl_compaction_proactiveness_order_max = MAX_PAGE_ORDER;
 static int sysctl_extfrag_threshold = 500;
 static int __read_mostly sysctl_compact_memory;
 
@@ -2223,7 +2225,8 @@ static bool kswapd_is_running(pg_data_t *pgdat)
  */
 static unsigned int fragmentation_score_zone(struct zone *zone)
 {
-	return extfrag_for_order(zone, COMPACTION_HPAGE_ORDER);
+	return extfrag_for_order(zone,
+				 READ_ONCE(sysctl_compaction_proactiveness_order));
 }
 
 /*
@@ -3162,6 +3165,9 @@ static bool kcompactd_node_suitable(pg_data_t *pgdat)
 		if (!can_compact)
 			continue;
 
+		if (compaction_deferred(zone, pgdat->kcompactd_max_order))
+			continue;
+
 		ret = compaction_suit_allocation_order(zone,
 				pgdat->kcompactd_max_order,
 				highest_zoneidx, alloc_flags,
@@ -3430,6 +3436,15 @@ static const struct ctl_table vm_compaction[] = {
 		.proc_handler	= compaction_proactiveness_sysctl_handler,
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= SYSCTL_ONE_HUNDRED,
+	},
+	{
+		.procname	= "compaction_proactiveness_order",
+		.data		= &sysctl_compaction_proactiveness_order,
+		.maxlen		= sizeof(sysctl_compaction_proactiveness_order),
+		.mode		= 0644,
+		.proc_handler	= proc_douintvec_minmax,
+		.extra1		= SYSCTL_ONE,
+		.extra2		= (void *)&sysctl_compaction_proactiveness_order_max,
 	},
 	{
 		.procname	= "extfrag_threshold",

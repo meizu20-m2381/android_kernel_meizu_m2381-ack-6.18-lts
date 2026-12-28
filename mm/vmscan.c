@@ -7963,6 +7963,29 @@ kswapd_try_sleep:
 	return 0;
 }
 
+#ifdef CONFIG_COMPACTION
+static bool pgdat_order0_compact_ready(pg_data_t *pgdat, int order,
+				       int highest_zoneidx)
+{
+	int i;
+	struct zone *z;
+
+	for_each_managed_zone_pgdat(z, pgdat, i, highest_zoneidx) {
+		unsigned long mark = low_wmark_pages(z) + compact_gap(order);
+		unsigned long free_pages = zone_page_state(z, NR_FREE_PAGES);
+
+		if (z->percpu_drift_mark && free_pages < z->percpu_drift_mark)
+			free_pages = zone_page_state_snapshot(z, NR_FREE_PAGES);
+
+		if (__zone_watermark_ok(z, 0, mark, highest_zoneidx,
+					0, free_pages))
+			return true;
+	}
+
+	return false;
+}
+#endif
+
 /*
  * A zone is low on free memory or too fragmented for high-order memory.  If
  * kswapd should reclaim (direct reclaim is deferred), wake it up for the zone's
@@ -7986,6 +8009,23 @@ void wakeup_kswapd(struct zone *zone, gfp_t gfp_flags, int order,
 						  &highest_zoneidx);
 
 	pgdat = zone->zone_pgdat;
+
+#ifdef CONFIG_COMPACTION
+	/*
+	 * Opportunistic high-order allocations (such as mTHP under defrag=defer)
+	 * should not wake kswapd to reclaim clean page cache when order-0 free
+	 * memory is healthy enough for compaction. Divert them to kcompactd; if
+	 * order-0 memory is genuinely low, cap kswapd's reclaim target to order 0.
+	 */
+	if (!defrag_mode && order > PAGE_ALLOC_COSTLY_ORDER &&
+	    !(gfp_flags & (__GFP_DIRECT_RECLAIM | __GFP_HIGH))) {
+		wakeup_kcompactd(pgdat, order, highest_zoneidx);
+		if (pgdat_order0_compact_ready(pgdat, order, highest_zoneidx))
+			return;
+		order = 0;
+	}
+#endif
+
 	curr_idx = READ_ONCE(pgdat->kswapd_highest_zoneidx);
 
 	if (curr_idx == MAX_NR_ZONES || curr_idx < highest_zoneidx)
