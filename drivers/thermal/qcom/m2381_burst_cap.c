@@ -3,14 +3,17 @@
  * m2381_burst_cap - Dual-channel proactive thermal cap for Meizu 20 (SM8550)
  *
  * Architecture:
- *  - Outer loop (hard fallback): 4-zone virtual substrate temperature (t7)
- *    modulated per-core overheat voting on APC1 (c3..c7) with strict 1:1
- *    lockstep over native {L0, L2, L4} OPP steps, plus independent t7-driven
- *    3-step hysteresis on little cluster (c0..c2).
- *  - Inner loop (temperature-gated disturbance feedforward): lockless, zero-IPI
+ *  - Substrate estimator: 10-zone CPU thermal sampling (7 cores + 3 c7 max)
+ *    using trim7 (average of 7 coolest cores, or 8-core virt when use_t7=0)
+ *    filtered by a time-constant-adaptive integer EMA (sub_ema_tau_ms=300).
+ *  - Outer loop (hard fallback): 2-zone (Z0/Z1 + cold Z-1) substrate-modulated
+ *    per-core overheat voting on APC1 (c3..c7) with strict 1:1 lockstep over
+ *    native {L0, L2, L4} OPP steps, plus independent sub_ema-driven 3-step
+ *    {L0, L2, L4} hysteresis on little cluster (c0..c2).
+ *  - Inner loop (zone-gated disturbance feedforward): lockless, zero-IPI
  *    snapshots from WALT util and DCVS DDR/LLCC bwmon to protect single-core
  *    bursts (act <= 1), pre-empt LMH on multi-core high-bandwidth streaming
- *    workloads when t7 >= Z1, and speed up recovery when load retreats.
+ *    workloads (Z0: half delay, Z1: 0ms), and speed up recovery on load retreat.
  */
 
 #define pr_fmt(fmt) "m2381_burst_cap: " fmt
@@ -23,6 +26,7 @@
 #include <linux/kthread.h>
 #include <linux/ktime.h>
 #include <linux/m2381_thermal_hint.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
@@ -34,7 +38,7 @@
 
 #define NUM_CLUSTERS		3
 #define NUM_CPUS		8
-#define NUM_CPUSS		4
+#define NUM_ZONES		2
 #define MAX_OPPS		32
 #define HINT_STALE_NS		(50ULL * NSEC_PER_MSEC)
 #define FALLBACK_BUSY_TH_PCT	60U
@@ -43,9 +47,6 @@
 /* Cluster representative CPUs on SM8550: 0-2 little, 3-6 mid, 7 big */
 static const int cluster_cpus[NUM_CLUSTERS] = { 0, 3, 7 };
 
-static const char * const cpuss_tz_names[NUM_CPUSS] = {
-	"cpuss-0", "cpuss-1", "cpuss-2", "cpuss-3"
-};
 static const char * const core_tz_names[NUM_CPUS - 1] = {
 	"cpu-0-0", "cpu-0-1", "cpu-0-2",
 	"cpu-1-0", "cpu-1-2", "cpu-1-4", "cpu-1-6"
@@ -74,6 +75,7 @@ static bool enable = true;
 static bool ff_enable = true;
 static bool ff_observe_only;
 static bool log_transitions = true;
+static bool use_t7 = true;
 
 module_param(ff_enable, bool, 0644);
 MODULE_PARM_DESC(ff_enable, "Enable inner-loop feedforward modulation");
@@ -81,66 +83,31 @@ module_param(ff_observe_only, bool, 0644);
 MODULE_PARM_DESC(ff_observe_only, "Compute/log feedforward metrics without altering cap decisions");
 module_param(log_transitions, bool, 0644);
 MODULE_PARM_DESC(log_transitions, "Log [STEP] telemetry to dmesg on cap level transitions");
+module_param(use_t7, bool, 0644);
+MODULE_PARM_DESC(use_t7, "Substrate estimator: 1=trim7 (7 coolest cores avg), 0=virt (8-core avg)");
 
 static unsigned int fast_poll_ms = 4;
 static unsigned int slow_poll_ms = 50;
+static unsigned int sub_ema_tau_ms = 300;
 module_param(fast_poll_ms, uint, 0644);
 module_param(slow_poll_ms, uint, 0644);
+module_param(sub_ema_tau_ms, uint, 0644);
+MODULE_PARM_DESC(sub_ema_tau_ms, "Adaptive EMA time constant for substrate temp in ms (0=bypass)");
 
-/* Outer-loop 4-zone t7 table (Z0..Z3) */
-static int z0_t7_mc = 70000;
-static int z1_t7_mc = 75000;
-static int z2_t7_mc = 81000;
-static int z3_t7_mc = 84000;
-module_param(z0_t7_mc, int, 0644);
-module_param(z1_t7_mc, int, 0644);
-module_param(z2_t7_mc, int, 0644);
-module_param(z3_t7_mc, int, 0644);
+/* Outer-loop 2-zone substrate table (Z0, Z1; cold Z-1 below zone_sub_mc[0]) */
+static int zone_sub_mc[NUM_ZONES] = { 70000, 81000 };
+static int zone_trip_mc[NUM_ZONES] = { 91000, 90000 };
+static unsigned int zone_max_lvl[NUM_ZONES] = { 2, 4 };
+static unsigned int zone_delay_ms[NUM_ZONES] = { 20, 8 };
+static unsigned int zone_cooldown_ms[NUM_ZONES] = { 50, 40 };
+static unsigned int zone_recover_ms[NUM_ZONES] = { 120, 200 };
 
-static int z0_trip_mc = 91000;
-static int z1_trip_mc = 91000;
-static int z2_trip_mc = 91000;
-static int z3_trip_mc = 90000;
-module_param(z0_trip_mc, int, 0644);
-module_param(z1_trip_mc, int, 0644);
-module_param(z2_trip_mc, int, 0644);
-module_param(z3_trip_mc, int, 0644);
-
-static unsigned int z0_delay_ms = 32;
-static unsigned int z1_delay_ms = 16;
-static unsigned int z2_delay_ms = 12;
-static unsigned int z3_delay_ms = 4;
-module_param(z0_delay_ms, uint, 0644);
-module_param(z1_delay_ms, uint, 0644);
-module_param(z2_delay_ms, uint, 0644);
-module_param(z3_delay_ms, uint, 0644);
-
-static unsigned int z0_cooldown_ms = 60;
-static unsigned int z1_cooldown_ms = 50;
-static unsigned int z2_cooldown_ms = 40;
-static unsigned int z3_cooldown_ms = 40;
-module_param(z0_cooldown_ms, uint, 0644);
-module_param(z1_cooldown_ms, uint, 0644);
-module_param(z2_cooldown_ms, uint, 0644);
-module_param(z3_cooldown_ms, uint, 0644);
-
-static unsigned int z0_recover_ms = 100;
-static unsigned int z1_recover_ms = 150;
-static unsigned int z2_recover_ms = 200;
-static unsigned int z3_recover_ms = 200;
-module_param(z0_recover_ms, uint, 0644);
-module_param(z1_recover_ms, uint, 0644);
-module_param(z2_recover_ms, uint, 0644);
-module_param(z3_recover_ms, uint, 0644);
-
-static unsigned int z0_max_lvl = 2;
-static unsigned int z1_max_lvl = 2;
-static unsigned int z2_max_lvl = 4;
-static unsigned int z3_max_lvl = 4;
-module_param(z0_max_lvl, uint, 0644);
-module_param(z1_max_lvl, uint, 0644);
-module_param(z2_max_lvl, uint, 0644);
-module_param(z3_max_lvl, uint, 0644);
+module_param_array(zone_sub_mc, int, NULL, 0644);
+module_param_array(zone_trip_mc, int, NULL, 0644);
+module_param_array(zone_max_lvl, uint, NULL, 0644);
+module_param_array(zone_delay_ms, uint, NULL, 0644);
+module_param_array(zone_cooldown_ms, uint, NULL, 0644);
+module_param_array(zone_recover_ms, uint, NULL, 0644);
 
 static int c7_trip_offset_mc = 3000;
 static int hyst_core_mc = 6000;
@@ -149,15 +116,17 @@ module_param(c7_trip_offset_mc, int, 0644);
 module_param(hyst_core_mc, int, 0644);
 module_param(soft_decay_margin_mc, int, 0644);
 
-/* Independent little cluster (policy0) 3-step hysteresis thresholds */
-static int lit_l1_on_mc = 74000;
-static int lit_l1_off_mc = 71000;
-static int lit_l2_on_mc = 80000;
-static int lit_l2_off_mc = 77000;
-module_param(lit_l1_on_mc, int, 0644);
-module_param(lit_l1_off_mc, int, 0644);
+/* Independent little cluster (policy0, Cortex-A510) L0/L2/L4 hysteresis */
+static unsigned int max_drop_little = 4;
+static int lit_l2_on_mc = 72000;
+static int lit_l2_off_mc = 68000;
+static int lit_l4_on_mc = 79000;
+static int lit_l4_off_mc = 74000;
+module_param(max_drop_little, uint, 0644);
 module_param(lit_l2_on_mc, int, 0644);
 module_param(lit_l2_off_mc, int, 0644);
+module_param(lit_l4_on_mc, int, 0644);
+module_param(lit_l4_off_mc, int, 0644);
 
 /* Inner-loop feedforward thresholds (MB/s and relative capacity util %) */
 static unsigned int bw_high_mbps = 24000;
@@ -196,7 +165,6 @@ struct burst_cap_state {
 	struct cluster_qos cl[NUM_CLUSTERS];
 	struct thermal_zone_device *tz_core[NUM_CPUS - 1];
 	struct thermal_zone_device *tz_c7[3];
-	struct thermal_zone_device *tz_cpuss[NUM_CPUSS];
 
 	struct kthread_worker *worker;
 	struct kthread_work poll_work;
@@ -209,6 +177,11 @@ struct burst_cap_state {
 	u64 cool_since_ns[NUM_CPUS];
 	u64 last_step_up_ns[NUM_CPUS];
 
+	/* Substrate adaptive EMA state */
+	int sub_ema_mc;
+	bool sub_ema_inited;
+	u64 last_sub_ts_ns;
+
 	/* Idle-time fallback tracking */
 	u64 prev_idle_us[NUM_CPUS];
 	u64 prev_wall_us[NUM_CPUS];
@@ -220,12 +193,11 @@ struct burst_cap_state {
 
 	/* Active cap levels */
 	int level_apc1;		/* {0, 2, 4} applied strictly to mid + big */
-	int level_little;	/* {0, 1, 2} applied to little */
+	int level_little;	/* {0, 2, 4} applied to little (clamped by max_drop_little) */
 
 	/* Telemetry snapshot */
 	int last_zone;
-	int last_t7_mc;
-	int last_cpuss_mc;
+	int last_t7_mc;		/* raw trim7 (7 coolest cores avg) */
 	int last_core_mc[NUM_CPUS];
 	unsigned int last_active_cnt;
 	u32 last_bw_mbps;
@@ -233,9 +205,9 @@ struct burst_cap_state {
 	u32 last_llcc_mbps;
 	u32 last_p_apc1;
 
-	/* Hit counters */
-	u64 apc1_hits[3];	/* idx 0=L0, 1=L2, 2=L4 */
-	u64 lit_hits[3];	/* idx 0=L0, 1=L1, 2=L2 */
+	/* Hit counters: 3 buckets mapped to L0 / L2 / L4 */
+	u64 apc1_hits[3];
+	u64 lit_lvl_hits[3];
 	u64 sensor_err_cnt;
 };
 
@@ -278,6 +250,13 @@ static int apc1_hit_idx(int level)
 	if (level >= 2)
 		return 1;
 	return 0;
+}
+
+static int lit_hit_idx(int level)
+{
+	if (level <= 0)
+		return 0;
+	return (level <= 2) ? 1 : 2;
 }
 
 static void sync_scaling_cur_freq(struct cluster_qos *cl,
@@ -450,16 +429,6 @@ static bool ensure_resources_ready_locked(void)
 		}
 	}
 
-	for (i = 0; i < NUM_CPUSS; i++) {
-		if (!bcap.tz_cpuss[i]) {
-			struct thermal_zone_device *tz =
-				thermal_zone_get_zone_by_name(cpuss_tz_names[i]);
-			if (IS_ERR(tz))
-				return false;
-			bcap.tz_cpuss[i] = tz;
-		}
-	}
-
 	bcap.ready = true;
 	pr_info("initialized: lit=%d opps (%u..%u kHz), mid=%d opps (%u..%u kHz), big=%d opps (%u..%u kHz)\n",
 		bcap.cl[0].num_opps, bcap.cl[0].opps_khz[0],
@@ -479,15 +448,16 @@ static bool valid_temp_mc(int t)
 }
 
 static bool sample_temperatures_locked(int core_mc[NUM_CPUS],
-				       int *cpuss_avg_mc, int *t7_mc)
+				       int *trim7_mc, int *raw_sub_mc)
 {
 	int sorted[NUM_CPUS];
-	int i, t, sum_cpuss = 0, sum_7 = 0, c7_max = INT_MIN;
+	int i, t, sum_7 = 0, sum_8 = 0, c7_max = INT_MIN;
 
 	for (i = 0; i < NUM_CPUS - 1; i++) {
 		if (thermal_zone_get_temp(bcap.tz_core[i], &t) || !valid_temp_mc(t))
 			return false;
 		core_mc[i] = t;
+		sum_8 += t;
 	}
 
 	for (i = 0; i < 3; i++) {
@@ -497,21 +467,37 @@ static bool sample_temperatures_locked(int core_mc[NUM_CPUS],
 			c7_max = t;
 	}
 	core_mc[7] = c7_max;
-
-	for (i = 0; i < NUM_CPUSS; i++) {
-		if (thermal_zone_get_temp(bcap.tz_cpuss[i], &t) || !valid_temp_mc(t))
-			return false;
-		sum_cpuss += t;
-	}
-	*cpuss_avg_mc = sum_cpuss / NUM_CPUSS;
+	sum_8 += c7_max;
 
 	memcpy(sorted, core_mc, sizeof(sorted));
 	sort(sorted, NUM_CPUS, sizeof(sorted[0]), cmp_int_asc, NULL);
 	for (i = 0; i < 7; i++)
 		sum_7 += sorted[i];
 
-	*t7_mc = (*cpuss_avg_mc + (sum_7 / 7)) / 2;
+	*trim7_mc = sum_7 / 7;
+	*raw_sub_mc = use_t7 ? *trim7_mc : (sum_8 / NUM_CPUS);
 	return true;
+}
+
+static int update_sub_ema_locked(int raw_sub_mc, u64 now_ns)
+{
+	unsigned int tau = sub_ema_tau_ms;
+	u64 dt_ms = 0;
+
+	if (bcap.sub_ema_inited && now_ns > bcap.last_sub_ts_ns)
+		dt_ms = div_u64(now_ns - bcap.last_sub_ts_ns, NSEC_PER_MSEC);
+
+	if (!bcap.sub_ema_inited || !tau || dt_ms >= tau) {
+		bcap.sub_ema_mc = raw_sub_mc;
+		bcap.sub_ema_inited = true;
+	} else if (dt_ms > 0) {
+		s64 diff = (s64)raw_sub_mc - (s64)bcap.sub_ema_mc;
+
+		bcap.sub_ema_mc += (int)div_s64(diff * (s64)dt_ms, (s64)tau);
+	}
+
+	bcap.last_sub_ts_ns = now_ns;
+	return bcap.sub_ema_mc;
 }
 
 static unsigned int fallback_cpu_busy_pct(int cpu)
@@ -620,61 +606,67 @@ static void sample_feedforward_locked(u64 now_ns)
 
 /* ---------------- Control loop ---------------- */
 
-static int select_zone(int t7_mc, struct zone_cfg *cfg)
+static int normalize_apc1_max_lvl(unsigned int raw)
 {
-	if (t7_mc >= z3_t7_mc) {
-		cfg->trip_mc = z3_trip_mc;
-		cfg->delay_ms = z3_delay_ms;
-		cfg->cooldown_ms = z3_cooldown_ms;
-		cfg->recover_ms = z3_recover_ms;
-		cfg->max_lvl = (z3_max_lvl >= 4) ? 4 : (z3_max_lvl >= 2 ? 2 : 0);
-		return 3;
-	}
-	if (t7_mc >= z2_t7_mc) {
-		cfg->trip_mc = z2_trip_mc;
-		cfg->delay_ms = z2_delay_ms;
-		cfg->cooldown_ms = z2_cooldown_ms;
-		cfg->recover_ms = z2_recover_ms;
-		cfg->max_lvl = (z2_max_lvl >= 4) ? 4 : (z2_max_lvl >= 2 ? 2 : 0);
+	if (raw >= 4)
+		return 4;
+	if (raw >= 2)
 		return 2;
-	}
-	if (t7_mc >= z1_t7_mc) {
-		cfg->trip_mc = z1_trip_mc;
-		cfg->delay_ms = z1_delay_ms;
-		cfg->cooldown_ms = z1_cooldown_ms;
-		cfg->recover_ms = z1_recover_ms;
-		cfg->max_lvl = (z1_max_lvl >= 4) ? 4 : (z1_max_lvl >= 2 ? 2 : 0);
-		return 1;
-	}
-	if (t7_mc >= z0_t7_mc) {
-		cfg->trip_mc = z0_trip_mc;
-		cfg->delay_ms = z0_delay_ms;
-		cfg->cooldown_ms = z0_cooldown_ms;
-		cfg->recover_ms = z0_recover_ms;
-		cfg->max_lvl = (z0_max_lvl >= 4) ? 4 : (z0_max_lvl >= 2 ? 2 : 0);
-		return 0;
+	return 0;
+}
+
+static int select_zone(int sub_mc, struct zone_cfg *cfg)
+{
+	int z;
+
+	for (z = NUM_ZONES - 1; z >= 0; z--) {
+		if (sub_mc >= zone_sub_mc[z]) {
+			cfg->trip_mc = zone_trip_mc[z];
+			cfg->delay_ms = zone_delay_ms[z];
+			cfg->cooldown_ms = zone_cooldown_ms[z];
+			cfg->recover_ms = zone_recover_ms[z];
+			cfg->max_lvl = normalize_apc1_max_lvl(zone_max_lvl[z]);
+			return z;
+		}
 	}
 
-	/* Cold zone: no new escalation, allow smooth recovery */
-	cfg->trip_mc = z0_trip_mc;
-	cfg->delay_ms = z0_delay_ms;
-	cfg->cooldown_ms = z0_cooldown_ms;
-	cfg->recover_ms = z0_recover_ms;
+	/* Cold zone (Z-1): no new escalation, allow smooth recovery */
+	cfg->trip_mc = zone_trip_mc[0];
+	cfg->delay_ms = zone_delay_ms[0];
+	cfg->cooldown_ms = zone_cooldown_ms[0];
+	cfg->recover_ms = zone_recover_ms[0];
 	cfg->max_lvl = 0;
 	return -1;
 }
 
-static int compute_little_level(int cur_lvl, int t7_mc)
+static int compute_little_level(int cur_lvl, int sub_mc)
 {
-	if (t7_mc >= lit_l2_on_mc)
-		return 2;
-	if (cur_lvl >= 2 && t7_mc > lit_l2_off_mc)
-		return 2;
-	if (t7_mc >= lit_l1_on_mc)
-		return 1;
-	if (cur_lvl >= 1 && t7_mc > lit_l1_off_mc)
-		return 1;
-	return 0;
+	int lvl;
+
+	if (cur_lvl <= 0) {
+		if (sub_mc >= lit_l4_on_mc)
+			lvl = 4;
+		else if (sub_mc >= lit_l2_on_mc)
+			lvl = 2;
+		else
+			lvl = 0;
+	} else if (cur_lvl <= 2) {
+		if (sub_mc >= lit_l4_on_mc)
+			lvl = 4;
+		else if (sub_mc <= lit_l2_off_mc)
+			lvl = 0;
+		else
+			lvl = 2;
+	} else {
+		if (sub_mc <= lit_l2_off_mc)
+			lvl = 0;
+		else if (sub_mc <= lit_l4_off_mc)
+			lvl = 2;
+		else
+			lvl = 4;
+	}
+
+	return min(lvl, (int)max_drop_little);
 }
 
 static void log_step_locked(int prev_apc1, int prev_lit)
@@ -683,7 +675,7 @@ static void log_step_locked(int prev_apc1, int prev_lit)
 		return;
 
 	pr_info("[STEP] apc1=L%d->L%d(mid=%u,big=%u) lit=L%d->L%d(%u) "
-		"sub=Z%d t7=%d cpuss=%d cores=[%d,%d,%d,%d,%d,%d,%d,%d] "
+		"sub=Z%d t7=%d ema=%d cores=[%d,%d,%d,%d,%d,%d,%d,%d] "
 		"act=%u bw=%u(d=%u/l=%u) mode=%s p=%u "
 		"hits=apc1(%llu/%llu/%llu),lit(%llu/%llu/%llu)\n",
 		prev_apc1, bcap.level_apc1,
@@ -691,7 +683,7 @@ static void log_step_locked(int prev_apc1, int prev_lit)
 		cluster_level_khz(&bcap.cl[2], bcap.level_apc1),
 		prev_lit, bcap.level_little,
 		cluster_level_khz(&bcap.cl[0], bcap.level_little),
-		bcap.last_zone, bcap.last_t7_mc, bcap.last_cpuss_mc,
+		bcap.last_zone, bcap.last_t7_mc, bcap.sub_ema_mc,
 		bcap.last_core_mc[0], bcap.last_core_mc[1],
 		bcap.last_core_mc[2], bcap.last_core_mc[3],
 		bcap.last_core_mc[4], bcap.last_core_mc[5],
@@ -700,13 +692,13 @@ static void log_step_locked(int prev_apc1, int prev_lit)
 		bcap.last_bw_mbps, bcap.last_ddr_mbps, bcap.last_llcc_mbps,
 		ff_mode_names[bcap.mode], bcap.last_p_apc1,
 		bcap.apc1_hits[0], bcap.apc1_hits[1], bcap.apc1_hits[2],
-		bcap.lit_hits[0], bcap.lit_hits[1], bcap.lit_hits[2]);
+		bcap.lit_lvl_hits[0], bcap.lit_lvl_hits[1], bcap.lit_lvl_hits[2]);
 }
 
 static void poll_work_fn(struct kthread_work *work)
 {
 	int core_mc[NUM_CPUS];
-	int cpuss_mc, t7_mc, zone;
+	int trim7_mc, raw_sub_mc, sub_ema_mc, zone;
 	struct zone_cfg zcfg;
 	bool ff_active;
 	unsigned int eff_delay_ms, eff_recover_ms;
@@ -726,30 +718,31 @@ static void poll_work_fn(struct kthread_work *work)
 		goto rearm;
 	}
 
-	if (!sample_temperatures_locked(core_mc, &cpuss_mc, &t7_mc)) {
+	if (!sample_temperatures_locked(core_mc, &trim7_mc, &raw_sub_mc)) {
 		bcap.sensor_err_cnt++;
+		bcap.sub_ema_inited = false;
 		release_all_caps_locked();
 		bcap.fast_mode = false;
 		goto rearm;
 	}
 
 	now_ns = ktime_get_mono_fast_ns();
+	sub_ema_mc = update_sub_ema_locked(raw_sub_mc, now_ns);
 	sample_feedforward_locked(now_ns);
 
-	zone = select_zone(t7_mc, &zcfg);
+	zone = select_zone(sub_ema_mc, &zcfg);
 	bcap.last_zone = zone;
-	bcap.last_t7_mc = t7_mc;
-	bcap.last_cpuss_mc = cpuss_mc;
+	bcap.last_t7_mc = trim7_mc;
 	memcpy(bcap.last_core_mc, core_mc, sizeof(core_mc));
 
 	ff_active = ff_enable && !ff_observe_only;
 	eff_delay_ms = zcfg.delay_ms;
 	eff_recover_ms = zcfg.recover_ms;
 
-	/* Thermal-zone-gated streaming pre-emption: strictly 0 gain when t7 < Z1 */
-	if (ff_active && zone >= 1 && bcap.last_active_cnt >= 3 &&
+	/* Zone-gated streaming pre-emption: Z0 halves delay, Z1 -> 0ms */
+	if (ff_active && zone >= 0 && bcap.last_active_cnt >= 3 &&
 	    bcap.mode == FF_MODE_STREAM)
-		eff_delay_ms = (zone >= 3) ? 0U : (zcfg.delay_ms / 2U);
+		eff_delay_ms = (zone >= 1) ? 0U : (zcfg.delay_ms / 2U);
 
 	/* Per-core voting on APC1 (c3..c7) */
 	for (i = 3; i < NUM_CPUS; i++) {
@@ -809,7 +802,7 @@ static void poll_work_fn(struct kthread_work *work)
 			need_fast = true;
 	}
 
-	new_lit = compute_little_level(bcap.level_little, t7_mc);
+	new_lit = compute_little_level(bcap.level_little, sub_ema_mc);
 
 	prev_apc1 = bcap.level_apc1;
 	prev_lit = bcap.level_little;
@@ -823,12 +816,13 @@ static void poll_work_fn(struct kthread_work *work)
 	bcap.level_little = new_lit;
 
 	bcap.apc1_hits[apc1_hit_idx(new_apc1)]++;
-	bcap.lit_hits[clamp(new_lit, 0, 2)]++;
+	bcap.lit_lvl_hits[lit_hit_idx(new_lit)]++;
 
 	if (new_apc1 != prev_apc1 || new_lit != prev_lit)
 		log_step_locked(prev_apc1, prev_lit);
 
-	if (zone >= 0 || t7_mc >= z0_t7_mc - 4000 || new_apc1 > 0 || new_lit > 0)
+	if (zone >= 0 || sub_ema_mc >= zone_sub_mc[0] - 4000 ||
+	    new_apc1 > 0 || new_lit > 0)
 		need_fast = true;
 	bcap.fast_mode = need_fast;
 
@@ -873,6 +867,8 @@ static int param_set_enable(const char *val, const struct kernel_param *kp)
 		pr_info("disabled; all caps released\n");
 	} else if (enable && !prev) {
 		mutex_lock(&bcap.lock);
+		bcap.sub_ema_inited = false;
+		bcap.ema_inited = false;
 		if (!bcap.suspended)
 			hrtimer_start(&bcap.poll_timer, ms_to_ktime(fast_poll_ms),
 				      HRTIMER_MODE_REL);
@@ -896,17 +892,17 @@ static int param_get_status(char *buf, const struct kernel_param *kp)
 
 	mutex_lock(&bcap.lock);
 	len = sysfs_emit(buf,
-			 "enable=%d ff=%d obs=%d ready=%d susp=%d fast=%d\n"
+			 "enable=%d ff=%d obs=%d use_t7=%d ready=%d susp=%d fast=%d\n"
 			 "mid=L%d(%u) big=L%d(%u) lit=L%d(%u)\n"
-			 "sub=Z%d t7=%d cpuss=%d cores=[%d,%d,%d,%d,%d,%d,%d,%d]\n"
+			 "sub=Z%d t7=%d ema=%d cores=[%d,%d,%d,%d,%d,%d,%d,%d]\n"
 			 "act=%u bw=%u(d=%u/l=%u) ema_bw=%u mode=%s p=%u\n"
-			 "hits: apc1=L0:%llu/L2:%llu/L4:%llu lit=L0:%llu/L1:%llu/L2:%llu err=%llu\n",
-			 enable, ff_enable, ff_observe_only,
+			 "hits: apc1=L0:%llu/L2:%llu/L4:%llu lit=L0:%llu/L2:%llu/L4:%llu err=%llu\n",
+			 enable, ff_enable, ff_observe_only, use_t7,
 			 bcap.ready, bcap.suspended, bcap.fast_mode,
 			 bcap.level_apc1, cluster_level_khz(&bcap.cl[1], bcap.level_apc1),
 			 bcap.level_apc1, cluster_level_khz(&bcap.cl[2], bcap.level_apc1),
 			 bcap.level_little, cluster_level_khz(&bcap.cl[0], bcap.level_little),
-			 bcap.last_zone, bcap.last_t7_mc, bcap.last_cpuss_mc,
+			 bcap.last_zone, bcap.last_t7_mc, bcap.sub_ema_mc,
 			 bcap.last_core_mc[0], bcap.last_core_mc[1],
 			 bcap.last_core_mc[2], bcap.last_core_mc[3],
 			 bcap.last_core_mc[4], bcap.last_core_mc[5],
@@ -915,7 +911,7 @@ static int param_get_status(char *buf, const struct kernel_param *kp)
 			 bcap.last_ddr_mbps, bcap.last_llcc_mbps,
 			 bcap.ema_bw, ff_mode_names[bcap.mode], bcap.last_p_apc1,
 			 bcap.apc1_hits[0], bcap.apc1_hits[1], bcap.apc1_hits[2],
-			 bcap.lit_hits[0], bcap.lit_hits[1], bcap.lit_hits[2],
+			 bcap.lit_lvl_hits[0], bcap.lit_lvl_hits[1], bcap.lit_lvl_hits[2],
 			 bcap.sensor_err_cnt);
 	mutex_unlock(&bcap.lock);
 
@@ -945,6 +941,7 @@ static int bcap_pm_notify(struct notifier_block *nb,
 	case PM_POST_SUSPEND:
 		mutex_lock(&bcap.lock);
 		WRITE_ONCE(bcap.suspended, false);
+		bcap.sub_ema_inited = false;
 		bcap.ema_inited = false;
 		if (enable)
 			hrtimer_start(&bcap.poll_timer, ms_to_ktime(slow_poll_ms),
