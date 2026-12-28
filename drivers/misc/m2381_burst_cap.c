@@ -4,23 +4,23 @@
  *
  * Target: Meizu 20 (M2381, SM8550 / Kalama, ACK 6.18 LTS)
  *
- * Design (V3-L1A):
+ * Design (V4 - Run 6 lockstep + 2-OPP stride L0/L2/L4):
  *  - Virtual substrate temperature:
  *      t7   = 0.5 * avg(cpuss-0..3) + 0.5 * avg(7 coolest CPU cores)
  *      virt = 0.5 * avg(cpuss-0..3) + 0.5 * avg(all 8 CPU cores)
- *  - Mid/Big semi-coupled clusters (c3-c6 + c7, shared APC1 rail):
- *      Per-core overheat voting (c3..c7) modulated by t7 4-zone table.
- *      Prime core c7 uses +c7_trip_offset_mc (+3C) to avoid zero-LMH false
- *      capping. When t7 < mid_lag_off_sub_mc (with hysteresis) and only c7
- *      is voting, mid cluster lags 1 OPP behind big (level_mid = max(floor,
- *      level_big - 1)). Early L1 floor (75/71C) captures the V/F efficiency
- *      sweet spot without touching single-core bursts.
+ *  - Mid/Big coupled clusters (c3-c6 + c7, shared APC1 rail):
+ *      Strict lockstep by default (mid_lag_on_c7_only=false) to avoid APC1
+ *      shared-rail voltage/frequency back-pulling. Per-core overheat voting
+ *      (c3..c7) modulated by t7 4-zone table with big_step_opps=2 (skipping
+ *      L1 and L3: L0 <-> L2 <-> L4). Prime core c7 uses +c7_trip_offset_mc
+ *      (+3C) to avoid zero-LMH false capping. Substrate floor is off by default
+ *      (floor_level_big=0).
  *  - Soft zone decay:
  *      When t7 drops to a cooler zone and vote[i] > z_max, allow recovery
  *      once core temp <= eff_trip - soft_decay_margin_mc (2C).
  *  - Little cluster (c0-c2):
- *      Driven directly by t7 with hysteresis and independent max_drop_little
- *      cap (default 2 -> 1785 MHz).
+ *      Driven directly by t7 with hysteresis (L1 69/66C, L2 75/72C) and
+ *      independent max_drop_little cap (default 2 -> 1785 MHz).
  *  - Enforcement:
  *      FREQ_QOS_MAX per cpufreq policy (coexists cleanly with thermal-engine-v2).
  *  - Polling:
@@ -97,6 +97,10 @@ static unsigned int max_drop_big = 4;
 module_param(max_drop_big, uint, 0644);
 MODULE_PARM_DESC(max_drop_big, "Max OPP step-down level for coupled mid+big clusters");
 
+static unsigned int big_step_opps = 2;
+module_param(big_step_opps, uint, 0644);
+MODULE_PARM_DESC(big_step_opps, "OPP stride per vote step for mid+big clusters (2 = L0<->L2<->L4)");
+
 static unsigned int max_drop_little = 2;
 module_param(max_drop_little, uint, 0644);
 MODULE_PARM_DESC(max_drop_little, "Max OPP step-down level for little cluster");
@@ -109,9 +113,9 @@ static int c7_trip_offset_mc = 3000;
 module_param(c7_trip_offset_mc, int, 0644);
 MODULE_PARM_DESC(c7_trip_offset_mc, "Extra trip temp offset (mC) for prime core c7 above zone_trip_mc");
 
-static bool mid_lag_on_c7_only = true;
+static bool mid_lag_on_c7_only = false;
 module_param(mid_lag_on_c7_only, bool, 0644);
-MODULE_PARM_DESC(mid_lag_on_c7_only, "Allow mid cluster to lag 1 OPP behind big when only c7 is voting");
+MODULE_PARM_DESC(mid_lag_on_c7_only, "Allow mid cluster to lag behind big when only c7 is voting (default 0 = lockstep)");
 
 static int mid_lag_off_sub_mc = 79000;
 module_param(mid_lag_off_sub_mc, int, 0644);
@@ -129,42 +133,46 @@ static int soft_decay_margin_mc = 2000;
 module_param(soft_decay_margin_mc, int, 0644);
 MODULE_PARM_DESC(soft_decay_margin_mc, "Core temp margin (mC) below eff_trip required for soft zone decay");
 
+static unsigned int floor_level_big = 0;
+module_param(floor_level_big, uint, 0644);
+MODULE_PARM_DESC(floor_level_big, "Substrate floor OPP level for big/mid (0 = disabled, default 0)");
+
 static int floor_on_mc = 75000;
 module_param(floor_on_mc, int, 0644);
-MODULE_PARM_DESC(floor_on_mc, "Substrate temp (mC) to lock big/mid floor at L1");
+MODULE_PARM_DESC(floor_on_mc, "Substrate temp (mC) to engage big/mid floor when floor_level_big > 0");
 
 static int floor_off_mc = 71000;
 module_param(floor_off_mc, int, 0644);
-MODULE_PARM_DESC(floor_off_mc, "Substrate temp (mC) to release big/mid L1 floor");
+MODULE_PARM_DESC(floor_off_mc, "Substrate temp (mC) to release big/mid floor");
 
-static int lit_l1_on_mc = 72000;
+static int lit_l1_on_mc = 69000;
 module_param(lit_l1_on_mc, int, 0644);
 MODULE_PARM_DESC(lit_l1_on_mc, "Substrate temp (mC) to drop little cluster to L1");
 
-static int lit_l1_off_mc = 69000;
+static int lit_l1_off_mc = 66000;
 module_param(lit_l1_off_mc, int, 0644);
 MODULE_PARM_DESC(lit_l1_off_mc, "Substrate temp (mC) to restore little cluster to L0");
 
-static int lit_l2_on_mc = 78000;
+static int lit_l2_on_mc = 75000;
 module_param(lit_l2_on_mc, int, 0644);
 MODULE_PARM_DESC(lit_l2_on_mc, "Substrate temp (mC) to drop little cluster to L2");
 
-static int lit_l2_off_mc = 75000;
+static int lit_l2_off_mc = 72000;
 module_param(lit_l2_off_mc, int, 0644);
 MODULE_PARM_DESC(lit_l2_off_mc, "Substrate temp (mC) to restore little cluster from L2 to L1");
 
-/* V3-L1A 4-zone substrate table (ascending thresholds in mC) */
-static int zone_sub_mc[NUM_ZONES] = { 70000, 75000, 78000, 80000 };
+/* V4 4-zone substrate table (Run 6 verified + L0/L2/L4 2-OPP stride) */
+static int zone_sub_mc[NUM_ZONES] = { 70000, 75000, 79000, 82000 };
 static int zone_sub_cnt = NUM_ZONES;
 module_param_array(zone_sub_mc, int, &zone_sub_cnt, 0644);
 MODULE_PARM_DESC(zone_sub_mc, "4 substrate zone entry thresholds (mC)");
 
-static int zone_trip_mc[NUM_ZONES] = { 91000, 91000, 90000, 89000 };
+static int zone_trip_mc[NUM_ZONES] = { 91000, 91000, 91000, 90000 };
 static int zone_trip_cnt = NUM_ZONES;
 module_param_array(zone_trip_mc, int, &zone_trip_cnt, 0644);
 MODULE_PARM_DESC(zone_trip_mc, "Per-core trip temp (mC) for each substrate zone (c3..c6; c7 adds offset)");
 
-static int zone_delay_ms[NUM_ZONES] = { 32, 16, 8, 0 };
+static int zone_delay_ms[NUM_ZONES] = { 32, 16, 12, 4 };
 static int zone_delay_cnt = NUM_ZONES;
 module_param_array(zone_delay_ms, int, &zone_delay_cnt, 0644);
 MODULE_PARM_DESC(zone_delay_ms, "Pre-step delay (ms) for each substrate zone");
@@ -174,7 +182,7 @@ static int zone_cooldown_cnt = NUM_ZONES;
 module_param_array(zone_cooldown_ms, int, &zone_cooldown_cnt, 0644);
 MODULE_PARM_DESC(zone_cooldown_ms, "Post-step settling cooldown (ms) for each zone");
 
-static int zone_max_lvl[NUM_ZONES] = { 1, 2, 3, 4 };
+static int zone_max_lvl[NUM_ZONES] = { 2, 2, 4, 4 };
 static int zone_max_cnt = NUM_ZONES;
 module_param_array(zone_max_lvl, int, &zone_max_cnt, 0644);
 MODULE_PARM_DESC(zone_max_lvl, "Max allowed big/mid OPP drop level per zone");
@@ -546,7 +554,7 @@ static void poll_work_fn(struct kthread_work *work)
 	int cpuss_avg, virt_mc, t7_mc, t_sub_mc, hot_core;
 	int z, i, dt_ms;
 	int t_trip, delay_ms, step_cd, z_max, rec_ms, hyst_mc;
-	int c7_off_mc, decay_margin_mc;
+	int c7_off_mc, decay_margin_mc, step, floor_lvl;
 	bool use_soft_decay, lag_active;
 	int new_mid, new_big, new_lit;
 	int max_vote_all = 0, max_vote_mid = 0;
@@ -600,10 +608,16 @@ static void poll_work_fn(struct kthread_work *work)
 	g_cap.last_zone = z;
 	g_cap.sample_cnt++;
 
-	/* Early L1 efficiency floor hysteresis for mid+big */
+	/* Optional substrate efficiency floor hysteresis for mid+big (default 0 = off) */
 	prev_floor = g_cap.floor_big;
-	if (t_sub_mc >= READ_ONCE(floor_on_mc))
-		g_cap.floor_big = 1;
+	step = clamp_t(int, (int)READ_ONCE(big_step_opps), 1, 4);
+	floor_lvl = clamp_t(int, (int)READ_ONCE(floor_level_big), 0,
+			    (int)READ_ONCE(max_drop_big));
+	floor_lvl = (floor_lvl / step) * step;
+	if (floor_lvl == 0)
+		g_cap.floor_big = 0;
+	else if (t_sub_mc >= READ_ONCE(floor_on_mc))
+		g_cap.floor_big = floor_lvl;
 	else if (t_sub_mc < READ_ONCE(floor_off_mc))
 		g_cap.floor_big = 0;
 
@@ -656,8 +670,10 @@ static void poll_work_fn(struct kthread_work *work)
 			   g_cap.cl[2].num_opps - 1);
 	if (coupled_cap < 0)
 		coupled_cap = 0;
+	coupled_cap = (coupled_cap / step) * step;
 	if (z_max > coupled_cap)
 		z_max = coupled_cap;
+	z_max = (z_max / step) * step;
 
 	for (i = 3; i < NUM_CPUS; i++) {
 		int tc = core_mc[i];
@@ -672,7 +688,7 @@ static void poll_work_fn(struct kthread_work *work)
 			if (g_cap.cd_ms[i] == 0 && g_cap.vote[i] < z_max) {
 				g_cap.hot_ms[i] += dt_ms;
 				if (delay_ms <= 0 || g_cap.hot_ms[i] >= delay_ms) {
-					g_cap.vote[i]++;
+					g_cap.vote[i] = min(z_max, g_cap.vote[i] + step);
 					vote_up_mask |= BIT(i);
 					g_cap.hot_ms[i] = 0;
 					g_cap.cd_ms[i] = step_cd;
@@ -687,7 +703,7 @@ static void poll_work_fn(struct kthread_work *work)
 				g_cap.cool_ms[i] += dt_ms;
 				if (g_cap.cool_ms[i] >= rec_ms) {
 					if (g_cap.vote[i] > 0) {
-						g_cap.vote[i]--;
+						g_cap.vote[i] = max(0, g_cap.vote[i] - step);
 						vote_dn_mask |= BIT(i);
 						if (!normal_cool && soft_cool)
 							soft_dn_mask |= BIT(i);
@@ -709,7 +725,7 @@ static void poll_work_fn(struct kthread_work *work)
 	lag_active = READ_ONCE(mid_lag_on_c7_only) && !g_cap.mid_lag_disabled &&
 		     (max_vote_mid == 0) && (g_cap.vote[7] > 0);
 	if (lag_active)
-		new_mid = clamp(max(g_cap.floor_big, new_big - 1), 0, coupled_cap);
+		new_mid = clamp(max(g_cap.floor_big, new_big - step), 0, coupled_cap);
 	else
 		new_mid = new_big;
 
@@ -1035,10 +1051,12 @@ static int __init m2381_burst_cap_init(void)
 		mutex_unlock(&g_cap.lock);
 	}
 
-	pr_info(CAP_TAG ": loaded V3-L1A (metric=%s fast=%ums slow=%ums max_drop=%u/%u c7_off=+%dC floor=%d/%dC)\n",
+	pr_info(CAP_TAG ": loaded V4 (metric=%s fast=%ums slow=%ums max_drop=%u/%u step=%u c7_off=+%dC floor=L%u(%d/%dC) lit=%d/%dC)\n",
 		use_t7 ? "t7" : "virt", fast_poll_ms, slow_poll_ms,
-		max_drop_big, max_drop_little,
-		c7_trip_offset_mc / 1000, floor_on_mc / 1000, floor_off_mc / 1000);
+		max_drop_big, max_drop_little, big_step_opps,
+		c7_trip_offset_mc / 1000, floor_level_big,
+		floor_on_mc / 1000, floor_off_mc / 1000,
+		lit_l1_on_mc / 1000, lit_l2_on_mc / 1000);
 	return 0;
 
 err_qos:
