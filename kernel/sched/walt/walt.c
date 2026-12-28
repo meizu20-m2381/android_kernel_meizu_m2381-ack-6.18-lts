@@ -5814,7 +5814,6 @@ static unsigned long calculate_ipc(int cpu)
 		ipc = (delta_intr * 100) / delta_cycl;
 
 	per_cpu(ipc_cnt, cpu) = ipc;
-	m2381_thint_update_ipc(cpu, (u32)ipc);
 	per_cpu(last_ipc_update, cpu) = cpu_rq(cpu)->clock;
 	trace_ipc_update(cpu, per_cpu(cycle_cnt, cpu), per_cpu(intr_cnt, cpu),
 			 per_cpu(ipc_cnt, cpu), per_cpu(last_ipc_update, cpu),

@@ -8,10 +8,9 @@
  *    lockstep over native {L0, L2, L4} OPP steps, plus independent t7-driven
  *    3-step hysteresis on little cluster (c0..c2).
  *  - Inner loop (temperature-gated disturbance feedforward): lockless, zero-IPI
- *    snapshots from WALT AMU IPC/util and DCVS DDR/LLCC bwmon to protect
- *    single-core bursts, pre-empt LMH on multi-core high-IPC / streaming
- *    workloads when t7 >= Z1, relax trip on low-IPC/low-BW stalls, and speed up
- *    recovery when load retreats.
+ *    snapshots from WALT util and DCVS DDR/LLCC bwmon to protect single-core
+ *    bursts (act <= 1), pre-empt LMH on multi-core high-bandwidth streaming
+ *    workloads when t7 >= Z1, and speed up recovery when load retreats.
  */
 
 #define pr_fmt(fmt) "m2381_burst_cap: " fmt
@@ -36,7 +35,6 @@
 #define NUM_CLUSTERS		3
 #define NUM_CPUS		8
 #define NUM_CPUSS		4
-#define NUM_ZONES		4
 #define MAX_OPPS		32
 #define HINT_STALE_NS		(50ULL * NSEC_PER_MSEC)
 #define FALLBACK_BUSY_TH_PCT	60U
@@ -61,16 +59,12 @@ struct m2381_cpu_thermal_hint m2381_cpu_hints[M2381_THINT_NR_CPUS];
 struct m2381_bw_thermal_hint m2381_bw_hint;
 
 enum ff_mode {
-	FF_MODE_STALL = 0,
-	FF_MODE_NORM,
-	FF_MODE_COMP,
+	FF_MODE_NORM = 0,
 	FF_MODE_STREAM,
 };
 
 static const char * const ff_mode_names[] = {
-	[FF_MODE_STALL]  = "stall",
 	[FF_MODE_NORM]   = "norm",
-	[FF_MODE_COMP]   = "comp",
 	[FF_MODE_STREAM] = "stream",
 };
 
@@ -96,8 +90,8 @@ module_param(slow_poll_ms, uint, 0644);
 /* Outer-loop 4-zone t7 table (Z0..Z3) */
 static int z0_t7_mc = 70000;
 static int z1_t7_mc = 75000;
-static int z2_t7_mc = 79000;
-static int z3_t7_mc = 82000;
+static int z2_t7_mc = 81000;
+static int z3_t7_mc = 84000;
 module_param(z0_t7_mc, int, 0644);
 module_param(z1_t7_mc, int, 0644);
 module_param(z2_t7_mc, int, 0644);
@@ -156,31 +150,22 @@ module_param(hyst_core_mc, int, 0644);
 module_param(soft_decay_margin_mc, int, 0644);
 
 /* Independent little cluster (policy0) 3-step hysteresis thresholds */
-static int lit_l1_on_mc = 69000;
-static int lit_l1_off_mc = 66000;
-static int lit_l2_on_mc = 75000;
-static int lit_l2_off_mc = 72000;
+static int lit_l1_on_mc = 74000;
+static int lit_l1_off_mc = 71000;
+static int lit_l2_on_mc = 80000;
+static int lit_l2_off_mc = 77000;
 module_param(lit_l1_on_mc, int, 0644);
 module_param(lit_l1_off_mc, int, 0644);
 module_param(lit_l2_on_mc, int, 0644);
 module_param(lit_l2_off_mc, int, 0644);
 
-/* Inner-loop feedforward thresholds (scales: IPC*100, MB/s, relative util %) */
-static unsigned int ipc_low_th = 90;
-static unsigned int ipc_high_th = 180;
-static unsigned int bw_high_mbps = 12000;
+/* Inner-loop feedforward thresholds (MB/s and relative capacity util %) */
+static unsigned int bw_high_mbps = 24000;
 static unsigned int active_util_pct = 55;
-static int low_heat_trip_relax_mc = 2000;
-module_param(ipc_low_th, uint, 0644);
-MODULE_PARM_DESC(ipc_low_th, "Low-IPC stall threshold (IPC * 100, e.g. 90 = 0.90 IPC)");
-module_param(ipc_high_th, uint, 0644);
-MODULE_PARM_DESC(ipc_high_th, "High-IPC compute threshold (IPC * 100, e.g. 180 = 1.80 IPC)");
 module_param(bw_high_mbps, uint, 0644);
 MODULE_PARM_DESC(bw_high_mbps, "High-bandwidth streaming threshold in MB/s");
 module_param(active_util_pct, uint, 0644);
 MODULE_PARM_DESC(active_util_pct, "Per-core relative capacity utilization % to count as active");
-module_param(low_heat_trip_relax_mc, int, 0644);
-MODULE_PARM_DESC(low_heat_trip_relax_mc, "Trip relaxation (mC) in Z1+ during low-IPC/low-BW stalls");
 
 /* ---------------- Driver state ---------------- */
 
@@ -229,7 +214,6 @@ struct burst_cap_state {
 	u64 prev_wall_us[NUM_CPUS];
 
 	/* Feedforward EMA & mode state */
-	u32 ema_ipc;
 	u32 ema_bw;
 	bool ema_inited;
 	enum ff_mode mode;
@@ -244,8 +228,6 @@ struct burst_cap_state {
 	int last_cpuss_mc;
 	int last_core_mc[NUM_CPUS];
 	unsigned int last_active_cnt;
-	u32 last_ipc_avg;
-	u32 last_ipc_max;
 	u32 last_bw_mbps;
 	u32 last_ddr_mbps;
 	u32 last_llcc_mbps;
@@ -561,18 +543,14 @@ static void sample_feedforward_locked(u64 now_ns)
 {
 	unsigned int active_cnt = 0;
 	unsigned int active_util_sum_pct = 0;
-	unsigned int ipc_valid_cnt = 0;
-	u32 ipc_sum = 0, ipc_max = 0;
 	u32 ddr_mbps = 0, llcc_mbps = 0, bw_mbps;
 	u64 ddr_ts, llcc_ts;
-	u32 cur_ipc_avg;
 	u32 opp_w, mode_w;
 	enum ff_mode mode;
 	int cpu;
 
 	for (cpu = 3; cpu < NUM_CPUS; cpu++) {
 		u64 util_ts = READ_ONCE(m2381_cpu_hints[cpu].util_ts_ns);
-		u64 ipc_ts = READ_ONCE(m2381_cpu_hints[cpu].ipc_ts_ns);
 		unsigned int pct;
 		bool active;
 
@@ -593,15 +571,6 @@ static void sample_feedforward_locked(u64 now_ns)
 		if (active) {
 			active_cnt++;
 			active_util_sum_pct += pct;
-			if (ipc_ts && now_ns >= ipc_ts &&
-			    (now_ns - ipc_ts) <= HINT_STALE_NS) {
-				u32 ipc = READ_ONCE(m2381_cpu_hints[cpu].ipc);
-
-				ipc_sum += ipc;
-				if (ipc > ipc_max)
-					ipc_max = ipc;
-				ipc_valid_cnt++;
-			}
 		}
 	}
 
@@ -614,34 +583,21 @@ static void sample_feedforward_locked(u64 now_ns)
 		llcc_mbps = READ_ONCE(m2381_bw_hint.llcc_mbps);
 
 	bw_mbps = max(ddr_mbps, llcc_mbps);
-	cur_ipc_avg = ipc_valid_cnt ? (ipc_sum / ipc_valid_cnt) : 0;
 
 	/* Lightweight integer EMA (tau ~16ms at 4ms poll) to avoid chatter */
 	if (!bcap.ema_inited) {
-		bcap.ema_ipc = cur_ipc_avg;
 		bcap.ema_bw = bw_mbps;
 		bcap.ema_inited = true;
 	} else {
-		if (ipc_valid_cnt)
-			bcap.ema_ipc = (3U * bcap.ema_ipc + cur_ipc_avg) >> 2;
-		else if (active_cnt == 0)
-			bcap.ema_ipc = 0;
 		bcap.ema_bw = (3U * bcap.ema_bw + bw_mbps) >> 2;
 	}
 
-	/* Classify workload mode with 15% exit hysteresis on stream bandwidth */
+	/* Two-state workload classification with 15% exit hysteresis on stream BW */
 	if (bcap.ema_bw >= bw_high_mbps ||
 	    (bcap.mode == FF_MODE_STREAM &&
 	     bcap.ema_bw >= (bw_high_mbps * 85U) / 100U)) {
 		mode = FF_MODE_STREAM;
 		mode_w = 130;
-	} else if (ipc_valid_cnt && bcap.ema_ipc >= ipc_high_th) {
-		mode = FF_MODE_COMP;
-		mode_w = 110;
-	} else if (ipc_valid_cnt && bcap.ema_ipc <= ipc_low_th &&
-		   bcap.ema_bw < bw_high_mbps) {
-		mode = FF_MODE_STALL;
-		mode_w = 50;
 	} else {
 		mode = FF_MODE_NORM;
 		mode_w = 100;
@@ -656,8 +612,6 @@ static void sample_feedforward_locked(u64 now_ns)
 
 	bcap.mode = mode;
 	bcap.last_active_cnt = active_cnt;
-	bcap.last_ipc_avg = cur_ipc_avg;
-	bcap.last_ipc_max = ipc_max;
 	bcap.last_ddr_mbps = ddr_mbps;
 	bcap.last_llcc_mbps = llcc_mbps;
 	bcap.last_bw_mbps = bw_mbps;
@@ -730,7 +684,7 @@ static void log_step_locked(int prev_apc1, int prev_lit)
 
 	pr_info("[STEP] apc1=L%d->L%d(mid=%u,big=%u) lit=L%d->L%d(%u) "
 		"sub=Z%d t7=%d cpuss=%d cores=[%d,%d,%d,%d,%d,%d,%d,%d] "
-		"act=%u ipc=%u/%u bw=%u(d=%u/l=%u) mode=%s p=%u "
+		"act=%u bw=%u(d=%u/l=%u) mode=%s p=%u "
 		"hits=apc1(%llu/%llu/%llu),lit(%llu/%llu/%llu)\n",
 		prev_apc1, bcap.level_apc1,
 		cluster_level_khz(&bcap.cl[1], bcap.level_apc1),
@@ -742,7 +696,7 @@ static void log_step_locked(int prev_apc1, int prev_lit)
 		bcap.last_core_mc[2], bcap.last_core_mc[3],
 		bcap.last_core_mc[4], bcap.last_core_mc[5],
 		bcap.last_core_mc[6], bcap.last_core_mc[7],
-		bcap.last_active_cnt, bcap.last_ipc_avg, bcap.last_ipc_max,
+		bcap.last_active_cnt,
 		bcap.last_bw_mbps, bcap.last_ddr_mbps, bcap.last_llcc_mbps,
 		ff_mode_names[bcap.mode], bcap.last_p_apc1,
 		bcap.apc1_hits[0], bcap.apc1_hits[1], bcap.apc1_hits[2],
@@ -755,7 +709,6 @@ static void poll_work_fn(struct kthread_work *work)
 	int cpuss_mc, t7_mc, zone;
 	struct zone_cfg zcfg;
 	bool ff_active;
-	int ff_trip_delta_mc = 0;
 	unsigned int eff_delay_ms, eff_recover_ms;
 	int new_apc1 = 0, new_lit;
 	int prev_apc1, prev_lit;
@@ -793,21 +746,14 @@ static void poll_work_fn(struct kthread_work *work)
 	eff_delay_ms = zcfg.delay_ms;
 	eff_recover_ms = zcfg.recover_ms;
 
-	/* Thermal-zone-gated feedforward modulation: strictly 0 gain when t7 < Z1 */
-	if (ff_active && zone >= 1) {
-		if (bcap.last_active_cnt >= 3 &&
-		    (bcap.mode == FF_MODE_COMP || bcap.mode == FF_MODE_STREAM)) {
-			eff_delay_ms = (zone >= 3) ? 0U : (zcfg.delay_ms / 2U);
-		} else if (bcap.mode == FF_MODE_STALL) {
-			ff_trip_delta_mc = low_heat_trip_relax_mc;
-		}
-	}
+	/* Thermal-zone-gated streaming pre-emption: strictly 0 gain when t7 < Z1 */
+	if (ff_active && zone >= 1 && bcap.last_active_cnt >= 3 &&
+	    bcap.mode == FF_MODE_STREAM)
+		eff_delay_ms = (zone >= 3) ? 0U : (zcfg.delay_ms / 2U);
 
 	/* Per-core voting on APC1 (c3..c7) */
 	for (i = 3; i < NUM_CPUS; i++) {
-		int eff_trip = zcfg.trip_mc +
-			       ((i == 7) ? c7_trip_offset_mc : 0) +
-			       ff_trip_delta_mc;
+		int eff_trip = zcfg.trip_mc + ((i == 7) ? c7_trip_offset_mc : 0);
 		int v = bcap.vote[i];
 
 		/* Single-core / light-concurrency hard protection */
@@ -953,7 +899,7 @@ static int param_get_status(char *buf, const struct kernel_param *kp)
 			 "enable=%d ff=%d obs=%d ready=%d susp=%d fast=%d\n"
 			 "mid=L%d(%u) big=L%d(%u) lit=L%d(%u)\n"
 			 "sub=Z%d t7=%d cpuss=%d cores=[%d,%d,%d,%d,%d,%d,%d,%d]\n"
-			 "act=%u ipc=%u/%u ema_ipc=%u bw=%u(d=%u/l=%u) ema_bw=%u mode=%s p=%u\n"
+			 "act=%u bw=%u(d=%u/l=%u) ema_bw=%u mode=%s p=%u\n"
 			 "hits: apc1=L0:%llu/L2:%llu/L4:%llu lit=L0:%llu/L1:%llu/L2:%llu err=%llu\n",
 			 enable, ff_enable, ff_observe_only,
 			 bcap.ready, bcap.suspended, bcap.fast_mode,
@@ -965,8 +911,7 @@ static int param_get_status(char *buf, const struct kernel_param *kp)
 			 bcap.last_core_mc[2], bcap.last_core_mc[3],
 			 bcap.last_core_mc[4], bcap.last_core_mc[5],
 			 bcap.last_core_mc[6], bcap.last_core_mc[7],
-			 bcap.last_active_cnt, bcap.last_ipc_avg, bcap.last_ipc_max,
-			 bcap.ema_ipc, bcap.last_bw_mbps,
+			 bcap.last_active_cnt, bcap.last_bw_mbps,
 			 bcap.last_ddr_mbps, bcap.last_llcc_mbps,
 			 bcap.ema_bw, ff_mode_names[bcap.mode], bcap.last_p_apc1,
 			 bcap.apc1_hits[0], bcap.apc1_hits[1], bcap.apc1_hits[2],
