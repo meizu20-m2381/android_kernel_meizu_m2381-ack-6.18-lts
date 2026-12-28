@@ -237,6 +237,8 @@ struct walt_sched_cluster {
 	unsigned int		max_freq;
 	unsigned int		walt_internal_freq_limit;
 	unsigned long		pre_smart_freq_capacity;
+	unsigned long		thermal_pressure_avg_fp;
+	u64			thermal_pressure_ts;
 	u64			aggr_grp_load;
 	/* Assume at most 100 frequency states per cluster */
 	unsigned int		freq_to_cost[MAX_FREQ_TABLE_ENTRIES];

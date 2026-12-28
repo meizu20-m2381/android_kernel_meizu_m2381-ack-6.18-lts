@@ -4760,10 +4760,103 @@ static unsigned long walt_freq_to_cap(struct walt_sched_cluster *cluster,
 	return min(cap, thermal_cap);
 }
 
-void update_cpu_capacity_helper(int cpu)
+#define WALT_THERMAL_EMA_SHIFT		10
+#define WALT_THERMAL_EMA_SEED_NS	(7ULL * NSEC_PER_MSEC)
+#define WALT_THERMAL_EMA_MIN_DT_NS	(2ULL * NSEC_PER_MSEC)
+#define WALT_THERMAL_EMA_DOWN_NS	(28ULL * NSEC_PER_MSEC)
+#define WALT_THERMAL_EMA_UP_NS		(8ULL * NSEC_PER_MSEC)
+#define WALT_THERMAL_EMA_MAX_DT_NS	(100ULL * NSEC_PER_MSEC)
+
+static unsigned long walt_smooth_thermal_pressure(struct walt_sched_cluster *cluster,
+						  int cpu)
+{
+	unsigned long raw = arch_scale_hw_pressure(cpu);
+	unsigned long avg_fp = READ_ONCE(cluster->thermal_pressure_avg_fp);
+	unsigned long raw_fp;
+	u64 now, last, dt, tau;
+
+	if (likely(!raw)) {
+		if (unlikely(avg_fp)) {
+			WRITE_ONCE(cluster->thermal_pressure_avg_fp, 0);
+			WRITE_ONCE(cluster->thermal_pressure_ts, ktime_get_ns());
+		}
+		return 0;
+	}
+
+	now = ktime_get_ns();
+	last = READ_ONCE(cluster->thermal_pressure_ts);
+	if (!avg_fp) {
+		dt = WALT_THERMAL_EMA_SEED_NS;
+	} else if (now > last) {
+		dt = now - last;
+		if (dt < WALT_THERMAL_EMA_MIN_DT_NS)
+			return avg_fp >> WALT_THERMAL_EMA_SHIFT;
+		if (dt > WALT_THERMAL_EMA_MAX_DT_NS)
+			dt = WALT_THERMAL_EMA_MAX_DT_NS;
+	} else {
+		return avg_fp >> WALT_THERMAL_EMA_SHIFT;
+	}
+
+	raw_fp = raw << WALT_THERMAL_EMA_SHIFT;
+	if (raw_fp > avg_fp) {
+		tau = WALT_THERMAL_EMA_DOWN_NS;
+		avg_fp += div64_u64((u64)(raw_fp - avg_fp) * dt, dt + tau);
+	} else if (raw_fp < avg_fp) {
+		tau = WALT_THERMAL_EMA_UP_NS;
+		avg_fp -= div64_u64((u64)(avg_fp - raw_fp) * dt, dt + tau);
+	}
+
+	WRITE_ONCE(cluster->thermal_pressure_avg_fp, avg_fp);
+	WRITE_ONCE(cluster->thermal_pressure_ts, now);
+	return avg_fp >> WALT_THERMAL_EMA_SHIFT;
+}
+
+static unsigned long walt_coupled_thermal_cap(int cpu,
+					      struct walt_sched_cluster *cluster,
+					      unsigned long arch_cap,
+					      unsigned long thermal_cap)
+{
+	int peer_cpu = -1;
+	struct walt_sched_cluster *peer;
+	unsigned long peer_press, peer_arch_cap;
+	unsigned int peer_ref_freq, self_ref_freq, peer_hw_freq, coupled_hw_freq;
+
+	cpufreq_cpu_predict_peer_freq(cpu, 0, &peer_cpu);
+	if (peer_cpu < 0 || peer_cpu >= nr_cpu_ids)
+		return thermal_cap;
+
+	peer = cpu_cluster(peer_cpu);
+	if (!peer || peer == cluster)
+		return thermal_cap;
+
+	peer_press = READ_ONCE(peer->thermal_pressure_avg_fp) >> WALT_THERMAL_EMA_SHIFT;
+	if (!peer_press)
+		return thermal_cap;
+
+	peer_arch_cap = arch_scale_cpu_capacity(peer_cpu);
+	peer_ref_freq = arch_scale_freq_ref(peer_cpu) ?: peer->max_possible_freq;
+	self_ref_freq = arch_scale_freq_ref(cpu) ?: cluster->max_possible_freq;
+	if (!peer_arch_cap || !peer_ref_freq || !self_ref_freq ||
+	    peer_press >= peer_arch_cap)
+		return thermal_cap;
+
+	peer_hw_freq = mult_frac(peer_ref_freq, peer_arch_cap - peer_press,
+				 peer_arch_cap);
+	coupled_hw_freq = cpufreq_cpu_predict_peer_freq(peer_cpu, peer_hw_freq, NULL);
+	if (coupled_hw_freq && coupled_hw_freq < self_ref_freq) {
+		unsigned long coupled_cap = mult_frac(arch_cap, coupled_hw_freq,
+						      self_ref_freq);
+		if (coupled_cap < thermal_cap)
+			thermal_cap = coupled_cap;
+	}
+
+	return thermal_cap;
+}
+
+static void __update_cpu_capacity_helper(int cpu, bool update_ema)
 {
 	unsigned long arch_cap = arch_scale_cpu_capacity(cpu);
-	unsigned long thermal_pressure = arch_scale_hw_pressure(cpu);
+	unsigned long thermal_pressure;
 	unsigned long thermal_cap, pre_sf_cap, final_cap, old;
 	unsigned int base_limit, real_freq, limit_freq;
 	struct walt_sched_cluster *cluster;
@@ -4772,14 +4865,20 @@ void update_cpu_capacity_helper(int cpu)
 	if (unlikely(walt_disabled))
 		return;
 
+	cluster = cpu_cluster(cpu);
+	thermal_pressure = update_ema ?
+			   walt_smooth_thermal_pressure(cluster, cpu) :
+			   (READ_ONCE(cluster->thermal_pressure_avg_fp) >>
+			    WALT_THERMAL_EMA_SHIFT);
+
 	/*
 	 * thermal_pressure = cpu_scale - curr_cap_as_per_thermal.
 	 * so,
 	 * curr_cap_as_per_thermal = cpu_scale - thermal_pressure.
 	 */
-
-	thermal_cap = arch_cap - thermal_pressure;
-	cluster = cpu_cluster(cpu);
+	thermal_cap = (arch_cap > thermal_pressure) ?
+		      (arch_cap - thermal_pressure) : 0;
+	thermal_cap = walt_coupled_thermal_cap(cpu, cluster, arch_cap, thermal_cap);
 
 	/*
 	 * Derive base capacity from coupled scaling_max_freq (honoring real_freq
@@ -4813,6 +4912,11 @@ void update_cpu_capacity_helper(int cpu)
 
 	if (old != wrq->cpu_capacity_orig)
 		trace_update_cpu_capacity(cpu, final_cap, wrq->cpu_capacity_orig);
+}
+
+void update_cpu_capacity_helper(int cpu)
+{
+	__update_cpu_capacity_helper(cpu, true);
 }
 
 /*
@@ -6138,11 +6242,28 @@ static void android_rvh_build_perf_domains(void *unused, bool *eas_check)
 
 static void android_rvh_update_thermal_stats(void *unused, int cpu)
 {
+	struct walt_sched_cluster *cluster;
+
 	if (unlikely(walt_disabled))
 		return;
 
 	get_entry_instr(UPDATE_THERMAL_STATS);
 	update_cpu_capacity_helper(cpu);
+
+	cluster = cpu_cluster(cpu);
+	if (cluster && cpu == cluster_first_cpu(cluster)) {
+		int peer_cpu = -1;
+
+		cpufreq_cpu_predict_peer_freq(cpu, 0, &peer_cpu);
+		if (peer_cpu >= 0 && peer_cpu < nr_cpu_ids) {
+			struct walt_sched_cluster *peer = cpu_cluster(peer_cpu);
+			int pcpu;
+
+			if (peer && peer != cluster)
+				for_each_cpu(pcpu, &peer->cpus)
+					__update_cpu_capacity_helper(pcpu, false);
+		}
+	}
 	update_instruction_data(UPDATE_THERMAL_STATS);
 }
 

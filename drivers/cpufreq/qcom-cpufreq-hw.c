@@ -498,6 +498,13 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 
 	table[i].frequency = CPUFREQ_TABLE_END;
 	policy->freq_table = table;
+	/*
+	 * Seed cpuinfo.max_freq with the highest hardware LUT entry (including
+	 * boost) before CPUFREQ_CREATE_POLICY so arch_topology normalizes
+	 * cpu_capacity and capacity_freq_ref against true peak frequency.
+	 */
+	if (drv_data->lut_count)
+		policy->cpuinfo.max_freq = drv_data->lut[drv_data->lut_count - 1].freq;
 	dev_pm_opp_set_sharing_cpus(cpu_dev, policy->cpus);
 
 	return 0;
@@ -573,13 +580,12 @@ static void qcom_lmh_dcvs_notify(struct qcom_cpufreq_data *data)
 		enable_irq(data->throttle_irq);
 	} else {
 		/*
-		 * Debounce sub-ms current/droop glitches: defer reporting
-		 * hw_pressure on the initial IRQ hit and re-check with
-		 * exponential hrtimer backoff (1 -> 2 -> 4 ms) before
-		 * falling back to deferrable 12 ms polling for sustained
-		 * thermal throttling.
+		 * Debounce short current/droop/thermal glitches (<=6 ms): defer
+		 * reporting hw_pressure until exponential hrtimer backoff
+		 * (1 -> 2 -> 4 ms, 7 ms total) confirms sustained throttling
+		 * before falling back to deferrable 12 ms polling.
 		 */
-		if (data->throttle_poll_cnt > 0)
+		if (data->throttle_poll_cnt >= 3)
 			arch_update_hw_pressure(policy->related_cpus, throttled_freq);
 
 		if (data->throttle_poll_cnt < 3) {
@@ -877,6 +883,7 @@ static struct cpufreq_driver cpufreq_qcom_hw_driver = {
 	.name		= "qcom-cpufreq-hw",
 	.ready		= qcom_cpufreq_ready,
 	.set_boost	= cpufreq_boost_set_sw,
+	.boost_enabled	= true,
 };
 
 static unsigned long qcom_cpufreq_hw_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
