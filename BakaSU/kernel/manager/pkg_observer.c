@@ -4,6 +4,13 @@
 #include <linux/namei.h>
 #include <linux/fsnotify_backend.h>
 #include <linux/sched.h>
+#ifndef MODULE
+#include <linux/sched/topology.h>
+#include <uapi/linux/sched/types.h>
+#include <linux/ioprio.h>
+#include <linux/cpumask.h>
+#include <linux/kthread.h>
+#endif
 #include <linux/slab.h>
 #include <linux/rculist.h>
 #include <linux/task_work.h>
@@ -23,23 +30,109 @@ struct watch_dir {
 
 static struct fsnotify_group *g;
 
+#ifndef MODULE
+static struct kthread_worker *ksu_throne_worker;
+
+static void ksu_throne_work_fn(struct kthread_work *work)
+{
+    track_throne(TRACK_THRONE_FORCE_SYNCHRONOUS | TRACK_THRONE_SKIP_IF_UNCHANGED);
+}
+
+static DEFINE_KTHREAD_WORK(ksu_throne_work, ksu_throne_work_fn);
+
+static void ksu_throne_worker_init(void)
+{
+    struct kthread_worker *worker;
+    cpumask_t little_mask;
+    unsigned long min_cap = ULONG_MAX;
+    unsigned long max_cap = 0;
+    int cpu;
+
+    worker = kthread_create_worker(0, "ksu_throne");
+    if (IS_ERR(worker)) {
+        pr_warn("failed to create ksu_throne worker (%ld), fallback to task_work\n", PTR_ERR(worker));
+        return;
+    }
+
+    {
+        struct sched_attr attr = {
+            .size = sizeof(attr),
+            .sched_policy = SCHED_BATCH,
+            .sched_nice = 10,
+        };
+        int err = sched_setattr_nocheck(worker->task, &attr);
+        if (err)
+            pr_warn("ksu_throne: sched_setattr_nocheck failed (%d)\n", err);
+    }
+    set_task_ioprio(worker->task, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 7));
+
+    cpumask_clear(&little_mask);
+    for_each_online_cpu (cpu) {
+        unsigned long cap = arch_scale_cpu_capacity(cpu);
+        if (cap < min_cap)
+            min_cap = cap;
+        if (cap > max_cap)
+            max_cap = cap;
+    }
+
+    if (min_cap < max_cap) {
+        for_each_online_cpu (cpu) {
+            if (arch_scale_cpu_capacity(cpu) == min_cap)
+                cpumask_set_cpu(cpu, &little_mask);
+        }
+    } else {
+        for (cpu = 0; cpu <= 2; cpu++) {
+            if (cpu_online(cpu))
+                cpumask_set_cpu(cpu, &little_mask);
+        }
+    }
+
+    if (!cpumask_empty(&little_mask)) {
+        int err = set_cpus_allowed_ptr(worker->task, &little_mask);
+        if (err)
+            pr_warn("ksu_throne: set_cpus_allowed_ptr failed (%d)\n", err);
+    }
+
+    ksu_throne_worker = worker;
+}
+
+static void ksu_throne_worker_exit(void)
+{
+    if (ksu_throne_worker) {
+        kthread_flush_work(&ksu_throne_work);
+        kthread_destroy_worker(ksu_throne_worker);
+        ksu_throne_worker = NULL;
+    }
+}
+#else
+static inline void ksu_throne_worker_init(void)
+{
+}
+
+static inline void ksu_throne_worker_exit(void)
+{
+}
+#endif
+
 static void ksu_track_throne_tw_func(struct callback_head *cb)
 {
     kfree(cb);
     // Runs after exit_fs() if the task is exiting; path lookups would oops
     if (current->flags & PF_EXITING)
         return;
-    track_throne(TRACK_THRONE_FORCE_SYNCHRONOUS);
+    track_throne(TRACK_THRONE_FORCE_SYNCHRONOUS | TRACK_THRONE_SKIP_IF_UNCHANGED);
 }
 
-// Never scan from the fsnotify handler: fsnotify_mark_srcu and the rename's dir
-// locks would be held for the whole scan. Defer with task_work, not a kthread
-// or kworker: the scan must finish before the rename returns, or the manager
-// can be opened before it is crowned, and it must run in the renamer's
-// (Android's) namespaces, which differ from init_task's on WSA/Waydroid.
 static void ksu_defer_track_throne(void)
 {
     struct callback_head *cb;
+
+#ifndef MODULE
+    if (ksu_throne_worker) {
+        kthread_queue_work(ksu_throne_worker, &ksu_throne_work);
+        return;
+    }
+#endif
 
     if (!(current->flags & PF_KTHREAD)) {
         cb = kzalloc(sizeof(*cb), GFP_KERNEL);
@@ -51,7 +144,7 @@ static void ksu_defer_track_throne(void)
         }
     }
     pr_warn("defer track_throne failed, run it inline\n");
-    track_throne(TRACK_THRONE_FORCE_SYNCHRONOUS);
+    track_throne(TRACK_THRONE_FORCE_SYNCHRONOUS | TRACK_THRONE_SKIP_IF_UNCHANGED);
 }
 
 static int ksu_handle_inode_event(struct fsnotify_mark *mark, u32 mask, struct inode *inode, struct inode *dir,
@@ -62,7 +155,7 @@ static int ksu_handle_inode_event(struct fsnotify_mark *mark, u32 mask, struct i
     if (mask & FS_ISDIR)
         return 0;
     if (file_name->len == 13 && !memcmp(file_name->name, "packages.list", 13)) {
-        pr_info("packages.list detected: %d\n", mask);
+        pr_debug("packages.list detected: %d\n", mask);
         ksu_defer_track_throne();
     }
     return 0;
@@ -142,13 +235,17 @@ int ksu_observer_init(void)
 {
     int ret = 0;
 
+    ksu_throne_worker_init();
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
     g = fsnotify_alloc_group(&ksu_ops, 0);
 #else
     g = fsnotify_alloc_group(&ksu_ops);
 #endif
-    if (IS_ERR(g))
+    if (IS_ERR(g)) {
+        ksu_throne_worker_exit();
         return PTR_ERR(g);
+    }
 
     ret = watch_one_dir(&g_watch);
     pr_info("%s done.\n", __func__);
@@ -160,5 +257,6 @@ void __exit ksu_observer_exit(void)
     unwatch_one_dir(&g_watch);
     // Wait for mark callbacks before module code is freed.
     fsnotify_destroy_group(g);
+    ksu_throne_worker_exit();
     pr_info("%s: done.\n", __func__);
 }

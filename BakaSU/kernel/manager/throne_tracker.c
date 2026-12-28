@@ -11,6 +11,7 @@
 #include <linux/stat.h>
 #include <linux/namei.h>
 #include <linux/kernel.h> // for container_of in UL
+#include <linux/mutex.h>
 #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
 #include <linux/susfs.h>
 #endif
@@ -285,6 +286,121 @@ struct track_throne_struct {
     unsigned int flags;
 };
 
+static DEFINE_MUTEX(throne_lock);
+static bool last_pkg_list_valid;
+static u64 last_pkg_list_hash;
+static size_t last_pkg_list_size;
+
+#define PKG_LIST_READ_CHUNK 4096
+
+static int hash_packages_list_file(struct file *fp, u64 *out_hash, size_t *out_size)
+{
+    u8 *rbuf;
+    loff_t pos = 0;
+    u64 hash = 0xcbf29ce484222325ULL;
+    size_t total = 0;
+
+    rbuf = kmalloc(PKG_LIST_READ_CHUNK, GFP_KERNEL);
+    if (!rbuf)
+        return -ENOMEM;
+
+    for (;;) {
+        ssize_t count = ksu_kernel_read_compat(fp, rbuf, PKG_LIST_READ_CHUNK, &pos);
+        ssize_t i;
+
+        if (count < 0) {
+            kfree(rbuf);
+            return (int)count;
+        }
+        if (count == 0)
+            break;
+
+        total += count;
+        for (i = 0; i < count; i++) {
+            hash ^= rbuf[i];
+            hash *= 0x100000001b3ULL;
+        }
+    }
+
+    kfree(rbuf);
+    *out_hash = hash;
+    *out_size = total;
+    return 0;
+}
+
+static int parse_packages_list_line(char *buf, struct list_head *uid_list)
+{
+    const char *delim = " ";
+    char *tmp = buf;
+    char *package;
+    char *uid;
+    u32 res;
+    struct uid_data *data;
+
+    package = strsep(&tmp, delim);
+    uid = strsep(&tmp, delim);
+    if (!uid || !package) {
+        pr_err("update_uid: package or uid is NULL!\n");
+        return -EINVAL;
+    }
+
+    if (kstrtou32(uid, 10, &res)) {
+        pr_err("update_uid: uid parse err\n");
+        return -EINVAL;
+    }
+
+    data = kzalloc(sizeof(*data), GFP_KERNEL);
+    if (!data)
+        return -ENOMEM;
+
+    data->uid = res;
+    strscpy(data->package, package, KSU_MAX_PACKAGE_NAME);
+    list_add_tail(&data->list, uid_list);
+    return 0;
+}
+
+static int read_packages_list_uids(struct file *fp, struct list_head *uid_list)
+{
+    u8 *rbuf;
+    char line_buf[KSU_MAX_PACKAGE_NAME];
+    size_t line_len = 0;
+    loff_t pos = 0;
+    int ret = 0;
+
+    rbuf = kmalloc(PKG_LIST_READ_CHUNK, GFP_KERNEL);
+    if (!rbuf)
+        return -ENOMEM;
+
+    for (;;) {
+        ssize_t count = ksu_kernel_read_compat(fp, rbuf, PKG_LIST_READ_CHUNK, &pos);
+        ssize_t i;
+
+        if (count <= 0)
+            break;
+
+        for (i = 0; i < count; i++) {
+            char c = (char)rbuf[i];
+
+            if (c == '\n') {
+                line_buf[line_len] = '\0';
+                ret = parse_packages_list_line(line_buf, uid_list);
+                line_len = 0;
+                if (ret) {
+                    if (ret == -EINVAL)
+                        ret = 0;
+                    goto done;
+                }
+            } else if (line_len < sizeof(line_buf) - 1) {
+                line_buf[line_len++] = c;
+            }
+        }
+    }
+
+done:
+    kfree(rbuf);
+    return ret;
+}
+
 void do_track_throne(void *data)
 {
     struct track_throne_struct *tts = (struct track_throne_struct *)data;
@@ -294,14 +410,14 @@ void do_track_throne(void *data)
     struct list_head uid_list;
     struct uid_data *np, *n;
     struct file *fp;
-    char chr = 0;
-    loff_t pos = 0;
-    loff_t line_start = 0;
-    char buf[KSU_MAX_PACKAGE_NAME];
+    u64 pkg_hash = 0;
+    size_t pkg_size = 0;
+    bool have_hash = false;
 
     // init uid list head
     INIT_LIST_HEAD(&uid_list);
 
+    mutex_lock(&throne_lock);
     const struct cred *old_cred = override_creds(ksu_cred);
 
     if (flags & TRACK_THRONE_FROM_RENAMEAT) {
@@ -318,53 +434,21 @@ void do_track_throne(void *data)
         }
     }
 
-    for (;;) {
-        struct uid_data *data = NULL;
-        ssize_t count = ksu_kernel_read_compat(fp, &chr, sizeof(chr), &pos);
-        const char *delim = " ";
-        char *package = NULL;
-        char *tmp = NULL;
-        char *uid = NULL;
-        u32 res;
-
-        if (count != sizeof(chr))
-            break;
-        if (chr != '\n')
-            continue;
-
-        count = ksu_kernel_read_compat(fp, buf, sizeof(buf) - 1, &line_start);
-        if (count <= 0) {
-            break;
-        }
-        buf[count] = '\0';
-
-        data = kzalloc(sizeof(struct uid_data), GFP_KERNEL);
-        if (!data) {
+    if (hash_packages_list_file(fp, &pkg_hash, &pkg_size) == 0) {
+        have_hash = true;
+        if ((flags & TRACK_THRONE_SKIP_IF_UNCHANGED) && last_pkg_list_valid &&
+            pkg_size == last_pkg_list_size && pkg_hash == last_pkg_list_hash) {
+            pr_debug("packages.list unchanged (size=%zu, hash=0x%llx), skip scan\n", pkg_size, pkg_hash);
             filp_close(fp, 0);
-            goto out;
+            revert_creds(old_cred);
+            mutex_unlock(&throne_lock);
+            return;
         }
+    }
 
-        tmp = buf;
-
-        package = strsep(&tmp, delim);
-        uid = strsep(&tmp, delim);
-        if (!uid || !package) {
-            pr_err("update_uid: package or uid is NULL!\n");
-            kfree(data);
-            break;
-        }
-
-        if (kstrtou32(uid, 10, &res)) {
-            pr_err("update_uid: uid parse err\n");
-            kfree(data);
-            break;
-        }
-        data->uid = res;
-        strscpy(data->package, package, KSU_MAX_PACKAGE_NAME);
-        list_add_tail(&data->list, &uid_list);
-
-        // reset line start
-        line_start = pos;
+    if (read_packages_list_uids(fp, &uid_list) == -ENOMEM) {
+        filp_close(fp, 0);
+        goto out;
     }
 
     filp_close(fp, 0);
@@ -379,6 +463,12 @@ void do_track_throne(void *data)
     search_manager("/data/app", 2, &uid_list);
     pr_info("Manager search finished\n");
 
+    if (have_hash) {
+        last_pkg_list_hash = pkg_hash;
+        last_pkg_list_size = pkg_size;
+        last_pkg_list_valid = true;
+    }
+
 prune:
     // then prune the allowlist
     ksu_prune_allowlist(is_uid_exist, &uid_list);
@@ -389,6 +479,7 @@ out:
         kfree(np);
     }
     revert_creds(old_cred);
+    mutex_unlock(&throne_lock);
 #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
     // Refresh after tracking completes, including deferred scans.
     susfs_parse_priority_app_strings();
@@ -402,6 +493,8 @@ out:
 void track_throne(unsigned int flags)
 {
     struct track_throne_struct *tts = kzalloc(sizeof(struct track_throne_struct), GFP_KERNEL);
+    if (!tts)
+        return;
     tts->flags = flags;
 
     if (flags & TRACK_THRONE_FORCE_SYNCHRONOUS) {
