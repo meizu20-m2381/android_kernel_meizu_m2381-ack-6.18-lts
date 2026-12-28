@@ -4,18 +4,23 @@
  *
  * Target: Meizu 20 (M2381, SM8550 / Kalama, ACK 6.18 LTS)
  *
- * Design (V2):
+ * Design (V3-L1A):
  *  - Virtual substrate temperature:
  *      t7   = 0.5 * avg(cpuss-0..3) + 0.5 * avg(7 coolest CPU cores)
  *      virt = 0.5 * avg(cpuss-0..3) + 0.5 * avg(all 8 CPU cores)
- *  - Mid/Big coupled clusters (c3-c6 + c7, shared APC1 rail):
- *      Per-core overheat voting (c3..c7) modulated by t7 zone table:
- *      t7 selects T_trip, first-step delay_ms, post-step cooldown_ms
- *      (thermal inertia settling window), zone_max_level, and recover_ms.
- *      Final level_big = clamp(max(vote[3..7], floor_big), 0, max_drop_big).
+ *  - Mid/Big semi-coupled clusters (c3-c6 + c7, shared APC1 rail):
+ *      Per-core overheat voting (c3..c7) modulated by t7 4-zone table.
+ *      Prime core c7 uses +c7_trip_offset_mc (+3C) to avoid zero-LMH false
+ *      capping. When t7 < mid_lag_off_sub_mc (with hysteresis) and only c7
+ *      is voting, mid cluster lags 1 OPP behind big (level_mid = max(floor,
+ *      level_big - 1)). Early L1 floor (75/71C) captures the V/F efficiency
+ *      sweet spot without touching single-core bursts.
+ *  - Soft zone decay:
+ *      When t7 drops to a cooler zone and vote[i] > z_max, allow recovery
+ *      once core temp <= eff_trip - soft_decay_margin_mc (2C).
  *  - Little cluster (c0-c2):
  *      Driven directly by t7 with hysteresis and independent max_drop_little
- *      cap (default 2 -> 1459 MHz).
+ *      cap (default 2 -> 1785 MHz).
  *  - Enforcement:
  *      FREQ_QOS_MAX per cpufreq policy (coexists cleanly with thermal-engine-v2).
  *  - Polling:
@@ -100,40 +105,64 @@ static int hyst_core_mc = 6000;
 module_param(hyst_core_mc, int, 0644);
 MODULE_PARM_DESC(hyst_core_mc, "Core temp hysteresis (mC) below T_trip for vote release");
 
-static int floor_on_mc = 78000;
+static int c7_trip_offset_mc = 3000;
+module_param(c7_trip_offset_mc, int, 0644);
+MODULE_PARM_DESC(c7_trip_offset_mc, "Extra trip temp offset (mC) for prime core c7 above zone_trip_mc");
+
+static bool mid_lag_on_c7_only = true;
+module_param(mid_lag_on_c7_only, bool, 0644);
+MODULE_PARM_DESC(mid_lag_on_c7_only, "Allow mid cluster to lag 1 OPP behind big when only c7 is voting");
+
+static int mid_lag_off_sub_mc = 79000;
+module_param(mid_lag_off_sub_mc, int, 0644);
+MODULE_PARM_DESC(mid_lag_off_sub_mc, "Substrate temp (mC) to disable mid_lag and force full lockstep");
+
+static int mid_lag_on_sub_mc = 77000;
+module_param(mid_lag_on_sub_mc, int, 0644);
+MODULE_PARM_DESC(mid_lag_on_sub_mc, "Substrate temp (mC) below which mid_lag re-enables (hysteresis)");
+
+static bool soft_zone_decay = true;
+module_param(soft_zone_decay, bool, 0644);
+MODULE_PARM_DESC(soft_zone_decay, "Allow votes above cooler zone_max_lvl to decay once core cools by margin");
+
+static int soft_decay_margin_mc = 2000;
+module_param(soft_decay_margin_mc, int, 0644);
+MODULE_PARM_DESC(soft_decay_margin_mc, "Core temp margin (mC) below eff_trip required for soft zone decay");
+
+static int floor_on_mc = 75000;
 module_param(floor_on_mc, int, 0644);
 MODULE_PARM_DESC(floor_on_mc, "Substrate temp (mC) to lock big/mid floor at L1");
 
-static int floor_off_mc = 74000;
+static int floor_off_mc = 71000;
 module_param(floor_off_mc, int, 0644);
 MODULE_PARM_DESC(floor_off_mc, "Substrate temp (mC) to release big/mid L1 floor");
 
-static int lit_l1_on_mc = 70000;
+static int lit_l1_on_mc = 72000;
 module_param(lit_l1_on_mc, int, 0644);
 MODULE_PARM_DESC(lit_l1_on_mc, "Substrate temp (mC) to drop little cluster to L1");
 
-static int lit_l1_off_mc = 67000;
+static int lit_l1_off_mc = 69000;
 module_param(lit_l1_off_mc, int, 0644);
 MODULE_PARM_DESC(lit_l1_off_mc, "Substrate temp (mC) to restore little cluster to L0");
 
-static int lit_l2_on_mc = 76000;
+static int lit_l2_on_mc = 78000;
 module_param(lit_l2_on_mc, int, 0644);
 MODULE_PARM_DESC(lit_l2_on_mc, "Substrate temp (mC) to drop little cluster to L2");
 
-static int lit_l2_off_mc = 73000;
+static int lit_l2_off_mc = 75000;
 module_param(lit_l2_off_mc, int, 0644);
 MODULE_PARM_DESC(lit_l2_off_mc, "Substrate temp (mC) to restore little cluster from L2 to L1");
 
-/* V2 4-zone substrate table (ascending thresholds in mC) */
-static int zone_sub_mc[NUM_ZONES] = { 65000, 72000, 77000, 80000 };
+/* V3-L1A 4-zone substrate table (ascending thresholds in mC) */
+static int zone_sub_mc[NUM_ZONES] = { 70000, 75000, 78000, 80000 };
 static int zone_sub_cnt = NUM_ZONES;
 module_param_array(zone_sub_mc, int, &zone_sub_cnt, 0644);
 MODULE_PARM_DESC(zone_sub_mc, "4 substrate zone entry thresholds (mC)");
 
-static int zone_trip_mc[NUM_ZONES] = { 88000, 88000, 86000, 85000 };
+static int zone_trip_mc[NUM_ZONES] = { 91000, 91000, 90000, 89000 };
 static int zone_trip_cnt = NUM_ZONES;
 module_param_array(zone_trip_mc, int, &zone_trip_cnt, 0644);
-MODULE_PARM_DESC(zone_trip_mc, "Per-core trip temp (mC) for each substrate zone");
+MODULE_PARM_DESC(zone_trip_mc, "Per-core trip temp (mC) for each substrate zone (c3..c6; c7 adds offset)");
 
 static int zone_delay_ms[NUM_ZONES] = { 32, 16, 8, 0 };
 static int zone_delay_cnt = NUM_ZONES;
@@ -193,6 +222,8 @@ struct burst_cap_state {
 	int cd_ms[NUM_CPUS];
 
 	int floor_big;
+	bool mid_lag_disabled;
+	int level_mid;
 	int level_big;
 	int level_little;
 
@@ -204,6 +235,7 @@ struct burst_cap_state {
 	int last_sub_mc;
 	int last_zone;
 	u64 sample_cnt;
+	u64 mid_lvl_hits[8];
 	u64 big_lvl_hits[8];
 	u64 lit_lvl_hits[4];
 };
@@ -382,6 +414,7 @@ static void apply_cluster_level(struct cluster_qos *cl, int level)
 static void reset_state_locked(const char *reason)
 {
 	int i;
+	int prev_mid = g_cap.level_mid;
 	int prev_big = g_cap.level_big;
 	int prev_lit = g_cap.level_little;
 
@@ -392,6 +425,8 @@ static void reset_state_locked(const char *reason)
 		g_cap.cd_ms[i] = 0;
 	}
 	g_cap.floor_big = 0;
+	g_cap.mid_lag_disabled = false;
+	g_cap.level_mid = 0;
 	g_cap.level_big = 0;
 	g_cap.level_little = 0;
 	g_cap.last_zone = -1;
@@ -400,10 +435,11 @@ static void reset_state_locked(const char *reason)
 	for (i = 0; i < NUM_CLUSTERS; i++)
 		apply_cluster_level(&g_cap.cl[i], 0);
 
-	if (READ_ONCE(log_transitions) && (prev_big > 0 || prev_lit > 0))
-		pr_info(CAP_TAG ": [STEP UP]   big L%d->L0(%u/%uMHz) lit L%d->L0(%uMHz) | reason=reset(%s)\n",
-			prev_big,
+	if (READ_ONCE(log_transitions) && (prev_mid > 0 || prev_big > 0 || prev_lit > 0))
+		pr_info(CAP_TAG ": [STEP UP]   mid L%d->L0(%uMHz) big L%d->L0(%uMHz) lit L%d->L0(%uMHz) | reason=reset(%s)\n",
+			prev_mid,
 			g_cap.cl[1].num_opps > 0 ? g_cap.cl[1].opps_khz[0] / 1000 : 0,
+			prev_big,
 			g_cap.cl[2].num_opps > 0 ? g_cap.cl[2].opps_khz[0] / 1000 : 0,
 			prev_lit,
 			g_cap.cl[0].num_opps > 0 ? g_cap.cl[0].opps_khz[0] / 1000 : 0,
@@ -510,10 +546,13 @@ static void poll_work_fn(struct kthread_work *work)
 	int cpuss_avg, virt_mc, t7_mc, t_sub_mc, hot_core;
 	int z, i, dt_ms;
 	int t_trip, delay_ms, step_cd, z_max, rec_ms, hyst_mc;
-	int new_big, new_lit, max_vote = 0;
+	int c7_off_mc, decay_margin_mc;
+	bool use_soft_decay, lag_active;
+	int new_mid, new_big, new_lit;
+	int max_vote_all = 0, max_vote_mid = 0;
 	int coupled_cap, lit_cap;
-	int prev_big, prev_lit, prev_floor;
-	u32 vote_up_mask = 0, vote_dn_mask = 0;
+	int prev_mid, prev_big, prev_lit, prev_floor;
+	u32 vote_up_mask = 0, vote_dn_mask = 0, soft_dn_mask = 0;
 	u64 now_ns;
 
 	mutex_lock(&g_cap.lock);
@@ -561,12 +600,18 @@ static void poll_work_fn(struct kthread_work *work)
 	g_cap.last_zone = z;
 	g_cap.sample_cnt++;
 
-	/* Hot-substrate L1 floor hysteresis for coupled mid+big */
+	/* Early L1 efficiency floor hysteresis for mid+big */
 	prev_floor = g_cap.floor_big;
 	if (t_sub_mc >= READ_ONCE(floor_on_mc))
 		g_cap.floor_big = 1;
 	else if (t_sub_mc < READ_ONCE(floor_off_mc))
 		g_cap.floor_big = 0;
+
+	/* Hysteresis latch for mid_lag_on_c7_only (prevents 79C boundary chatter) */
+	if (t_sub_mc >= READ_ONCE(mid_lag_off_sub_mc))
+		g_cap.mid_lag_disabled = true;
+	else if (t_sub_mc < READ_ONCE(mid_lag_on_sub_mc))
+		g_cap.mid_lag_disabled = false;
 
 	/* Independent little cluster control driven directly by substrate temp */
 	new_lit = g_cap.level_little;
@@ -587,8 +632,11 @@ static void poll_work_fn(struct kthread_work *work)
 			new_lit = 1;
 	}
 
-	/* Per-core voting for mid (c3..c6) and big (c7) */
+	/* Per-core voting for mid (c3..c6) and big (c7 with independent offset) */
 	hyst_mc = READ_ONCE(hyst_core_mc);
+	c7_off_mc = READ_ONCE(c7_trip_offset_mc);
+	use_soft_decay = READ_ONCE(soft_zone_decay);
+	decay_margin_mc = READ_ONCE(soft_decay_margin_mc);
 	if (z >= 0) {
 		t_trip = READ_ONCE(zone_trip_mc[z]);
 		delay_ms = READ_ONCE(zone_delay_ms[z]);
@@ -613,11 +661,13 @@ static void poll_work_fn(struct kthread_work *work)
 
 	for (i = 3; i < NUM_CPUS; i++) {
 		int tc = core_mc[i];
+		int eff_trip = t_trip + (i == 7 ? c7_off_mc : 0);
+		bool normal_cool, soft_cool;
 
 		if (g_cap.cd_ms[i] > 0)
 			g_cap.cd_ms[i] = max(0, g_cap.cd_ms[i] - dt_ms);
 
-		if (z >= 0 && tc >= t_trip) {
+		if (z >= 0 && tc >= eff_trip) {
 			g_cap.cool_ms[i] = 0;
 			if (g_cap.cd_ms[i] == 0 && g_cap.vote[i] < z_max) {
 				g_cap.hot_ms[i] += dt_ms;
@@ -630,12 +680,17 @@ static void poll_work_fn(struct kthread_work *work)
 			}
 		} else {
 			g_cap.hot_ms[i] = 0;
-			if (z < 0 || (tc >= 0 && tc <= t_trip - hyst_mc)) {
+			normal_cool = (z < 0) || (tc >= 0 && tc <= eff_trip - hyst_mc);
+			soft_cool = use_soft_decay && (g_cap.vote[i] > z_max) &&
+				    (tc >= 0 && tc <= eff_trip - decay_margin_mc);
+			if (normal_cool || soft_cool) {
 				g_cap.cool_ms[i] += dt_ms;
 				if (g_cap.cool_ms[i] >= rec_ms) {
 					if (g_cap.vote[i] > 0) {
 						g_cap.vote[i]--;
 						vote_dn_mask |= BIT(i);
+						if (!normal_cool && soft_cool)
+							soft_dn_mask |= BIT(i);
 					}
 					g_cap.cool_ms[i] = 0;
 				}
@@ -644,38 +699,51 @@ static void poll_work_fn(struct kthread_work *work)
 			}
 		}
 
-		if (g_cap.vote[i] > max_vote)
-			max_vote = g_cap.vote[i];
+		if (g_cap.vote[i] > max_vote_all)
+			max_vote_all = g_cap.vote[i];
+		if (i < 7 && g_cap.vote[i] > max_vote_mid)
+			max_vote_mid = g_cap.vote[i];
 	}
 
-	new_big = clamp(max(max_vote, g_cap.floor_big), 0, coupled_cap);
+	new_big = clamp(max(max_vote_all, g_cap.floor_big), 0, coupled_cap);
+	lag_active = READ_ONCE(mid_lag_on_c7_only) && !g_cap.mid_lag_disabled &&
+		     (max_vote_mid == 0) && (g_cap.vote[7] > 0);
+	if (lag_active)
+		new_mid = clamp(max(g_cap.floor_big, new_big - 1), 0, coupled_cap);
+	else
+		new_mid = new_big;
+
 	lit_cap = min((int)READ_ONCE(max_drop_little), g_cap.cl[0].num_opps - 1);
 	if (lit_cap < 0)
 		lit_cap = 0;
 	new_lit = clamp(new_lit, 0, lit_cap);
 
+	prev_mid = g_cap.level_mid;
 	prev_big = g_cap.level_big;
 	prev_lit = g_cap.level_little;
+	g_cap.level_mid = new_mid;
 	g_cap.level_big = new_big;
 	g_cap.level_little = new_lit;
 
-	/* Apply coupled mid (cl[1]) + big (cl[2]) and independent little (cl[0]) */
-	apply_cluster_level(&g_cap.cl[1], new_big);
+	/* Apply semi-coupled mid (cl[1]) + big (cl[2]) and independent little (cl[0]) */
+	apply_cluster_level(&g_cap.cl[1], new_mid);
 	apply_cluster_level(&g_cap.cl[2], new_big);
 	apply_cluster_level(&g_cap.cl[0], new_lit);
 
+	if (new_mid < ARRAY_SIZE(g_cap.mid_lvl_hits))
+		g_cap.mid_lvl_hits[new_mid]++;
 	if (new_big < ARRAY_SIZE(g_cap.big_lvl_hits))
 		g_cap.big_lvl_hits[new_big]++;
 	if (new_lit < ARRAY_SIZE(g_cap.lit_lvl_hits))
 		g_cap.lit_lvl_hits[new_lit]++;
 
 	if (READ_ONCE(log_transitions) &&
-	    (new_big != prev_big || new_lit != prev_lit)) {
-		char rsn[160];
+	    (new_mid != prev_mid || new_big != prev_big || new_lit != prev_lit)) {
+		char rsn[192];
 		int rlen = 0;
 		const char *act;
-		bool any_down = (new_big > prev_big) || (new_lit > prev_lit);
-		bool any_up = (new_big < prev_big) || (new_lit < prev_lit);
+		bool any_down = (new_mid > prev_mid) || (new_big > prev_big) || (new_lit > prev_lit);
+		bool any_up = (new_mid < prev_mid) || (new_big < prev_big) || (new_lit < prev_lit);
 
 		if (any_down && any_up)
 			act = "[STEP MIX] ";
@@ -697,7 +765,8 @@ static void poll_work_fn(struct kthread_work *work)
 					}
 				}
 				rlen += scnprintf(rsn + rlen, sizeof(rsn) - rlen,
-					">=%dC,d=%dms)", t_trip / 1000, delay_ms);
+					">=%d/%dC,d=%dms)", t_trip / 1000,
+					(t_trip + c7_off_mc) / 1000, delay_ms);
 			} else if (g_cap.floor_big > prev_floor) {
 				rlen += scnprintf(rsn + rlen, sizeof(rsn) - rlen,
 					"big:floor_on(sub>=%dC)", READ_ONCE(floor_on_mc) / 1000);
@@ -709,7 +778,8 @@ static void poll_work_fn(struct kthread_work *work)
 				bool first = true;
 
 				rlen += scnprintf(rsn + rlen, sizeof(rsn) - rlen,
-					z < 0 ? "big:zone_exit(" : "big:cool(");
+					z < 0 ? "big:zone_exit(" :
+					(soft_dn_mask ? "big:z_decay(" : "big:cool("));
 				for (i = 3; i < NUM_CPUS; i++) {
 					if (vote_dn_mask & BIT(i)) {
 						rlen += scnprintf(rsn + rlen, sizeof(rsn) - rlen,
@@ -726,6 +796,17 @@ static void poll_work_fn(struct kthread_work *work)
 			}
 		}
 
+		if (new_mid != prev_mid && new_big == prev_big) {
+			if (rlen > 0)
+				rlen += scnprintf(rsn + rlen, sizeof(rsn) - rlen, " ");
+			rlen += scnprintf(rsn + rlen, sizeof(rsn) - rlen,
+				"mid:%s", lag_active ? "lag_on" : "lockstep");
+		} else if (lag_active && new_mid < new_big) {
+			if (rlen > 0)
+				rlen += scnprintf(rsn + rlen, sizeof(rsn) - rlen, " ");
+			rlen += scnprintf(rsn + rlen, sizeof(rsn) - rlen, "mid:lag");
+		}
+
 		if (new_lit != prev_lit) {
 			if (rlen > 0)
 				rlen += scnprintf(rsn + rlen, sizeof(rsn) - rlen, " ");
@@ -739,10 +820,11 @@ static void poll_work_fn(struct kthread_work *work)
 					(new_lit == 0 ? READ_ONCE(lit_l1_off_mc) : READ_ONCE(lit_l2_off_mc)) / 1000);
 		}
 
-		pr_info(CAP_TAG ": %s big L%d->L%d(%u/%uMHz) lit L%d->L%d(%uMHz) | reason=%s | sub=%d.%dC(t7:%d.%d virt:%d.%d cpuss:%d.%d z=%d) | temp(C)=c0:%d c1:%d c2:%d c3:%d c4:%d c5:%d c6:%d c7:%d | votes=%d/%d/%d/%d/%d\n",
+		pr_info(CAP_TAG ": %s mid L%d->L%d(%uMHz) big L%d->L%d(%uMHz) lit L%d->L%d(%uMHz) | reason=%s | sub=%d.%dC(t7:%d.%d virt:%d.%d cpuss:%d.%d z=%d) | temp(C)=c0:%d c1:%d c2:%d c3:%d c4:%d c5:%d c6:%d c7:%d | votes=%d/%d/%d/%d/%d\n",
 			act,
+			prev_mid, new_mid,
+			g_cap.cl[1].opps_khz[new_mid] / 1000,
 			prev_big, new_big,
-			g_cap.cl[1].opps_khz[new_big] / 1000,
 			g_cap.cl[2].opps_khz[new_big] / 1000,
 			prev_lit, new_lit,
 			g_cap.cl[0].opps_khz[new_lit] / 1000,
@@ -759,7 +841,7 @@ static void poll_work_fn(struct kthread_work *work)
 	}
 
 	/* Dual-rate mode decision: fast 4ms when hot/capped, slow 50ms when cool/idle */
-	g_cap.fast_mode = (new_big > 0 || new_lit > 0 ||
+	g_cap.fast_mode = (new_mid > 0 || new_big > 0 || new_lit > 0 ||
 			   t_sub_mc >= READ_ONCE(fast_enter_sub_mc) ||
 			   hot_core >= READ_ONCE(fast_enter_core_mc));
 
@@ -875,10 +957,11 @@ static int status_param_get(char *buf, const struct kernel_param *kp)
 		g_cap.last_core_mc[4] / 1000, g_cap.last_core_mc[5] / 1000,
 		g_cap.last_core_mc[6] / 1000, g_cap.last_core_mc[7] / 1000);
 	len += sysfs_emit_at(buf, len,
-		"big_mid: L%d (floor=L%d, cap=%u/%u MHz) votes(c3..c7)=%d/%d/%d/%d/%d\n",
-		g_cap.level_big, g_cap.floor_big,
-		g_cap.cl[1].num_opps > g_cap.level_big ?
-			g_cap.cl[1].opps_khz[g_cap.level_big] / 1000 : 0,
+		"mid/big: L%d/L%d (floor=L%d, lag=%s, cap=%u/%u MHz) votes(c3..c7)=%d/%d/%d/%d/%d\n",
+		g_cap.level_mid, g_cap.level_big, g_cap.floor_big,
+		(mid_lag_on_c7_only && !g_cap.mid_lag_disabled) ? "ready" : "lockstep",
+		g_cap.cl[1].num_opps > g_cap.level_mid ?
+			g_cap.cl[1].opps_khz[g_cap.level_mid] / 1000 : 0,
 		g_cap.cl[2].num_opps > g_cap.level_big ?
 			g_cap.cl[2].opps_khz[g_cap.level_big] / 1000 : 0,
 		g_cap.vote[3], g_cap.vote[4], g_cap.vote[5],
@@ -888,6 +971,11 @@ static int status_param_get(char *buf, const struct kernel_param *kp)
 		g_cap.level_little,
 		g_cap.cl[0].num_opps > g_cap.level_little ?
 			g_cap.cl[0].opps_khz[g_cap.level_little] / 1000 : 0);
+	len += sysfs_emit_at(buf, len,
+		"mid_hits(L0..L5)=%llu/%llu/%llu/%llu/%llu/%llu\n",
+		g_cap.mid_lvl_hits[0], g_cap.mid_lvl_hits[1],
+		g_cap.mid_lvl_hits[2], g_cap.mid_lvl_hits[3],
+		g_cap.mid_lvl_hits[4], g_cap.mid_lvl_hits[5]);
 	len += sysfs_emit_at(buf, len,
 		"big_hits(L0..L5)=%llu/%llu/%llu/%llu/%llu/%llu lit_hits(L0..L2)=%llu/%llu/%llu\n",
 		g_cap.big_lvl_hits[0], g_cap.big_lvl_hits[1],
@@ -947,9 +1035,10 @@ static int __init m2381_burst_cap_init(void)
 		mutex_unlock(&g_cap.lock);
 	}
 
-	pr_info(CAP_TAG ": loaded (metric=%s fast=%ums slow=%ums max_drop=%u/%u)\n",
+	pr_info(CAP_TAG ": loaded V3-L1A (metric=%s fast=%ums slow=%ums max_drop=%u/%u c7_off=+%dC floor=%d/%dC)\n",
 		use_t7 ? "t7" : "virt", fast_poll_ms, slow_poll_ms,
-		max_drop_big, max_drop_little);
+		max_drop_big, max_drop_little,
+		c7_trip_offset_mc / 1000, floor_on_mc / 1000, floor_off_mc / 1000);
 	return 0;
 
 err_qos:
