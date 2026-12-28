@@ -79,3 +79,4 @@ obj-$(CONFIG_MISC_RP1)		+= rp1/
 obj-$(CONFIG_PKVM_SMC_FILTER)	+= pkvm-smc/
 obj-$(CONFIG_PKVM_IOMMU_TEMPLATE)  += pkvm-iommu-temp/
 obj-$(CONFIG_M2381_PERF_WATCH)	+= m2381_perf_watch.o
+obj-$(CONFIG_M2381_BURST_CAP)	+= m2381_burst_cap.o
