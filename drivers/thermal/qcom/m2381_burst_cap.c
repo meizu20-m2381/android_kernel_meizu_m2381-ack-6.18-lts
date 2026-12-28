@@ -109,9 +109,12 @@ module_param_array(zone_delay_ms, uint, NULL, 0644);
 module_param_array(zone_cooldown_ms, uint, NULL, 0644);
 module_param_array(zone_recover_ms, uint, NULL, 0644);
 
+static int zone_hyst_mc = 2000;
 static int c7_trip_offset_mc = 3000;
 static int hyst_core_mc = 6000;
 static int soft_decay_margin_mc = 2000;
+module_param(zone_hyst_mc, int, 0644);
+MODULE_PARM_DESC(zone_hyst_mc, "Downward hysteresis (mC) for APC1 Z0/Z1 thermal zone transitions");
 module_param(c7_trip_offset_mc, int, 0644);
 module_param(hyst_core_mc, int, 0644);
 module_param(soft_decay_margin_mc, int, 0644);
@@ -338,6 +341,7 @@ static void release_all_caps_locked(void)
 
 	bcap.level_apc1 = 0;
 	bcap.level_little = 0;
+	bcap.last_zone = -1;
 }
 
 /* ---------------- Lazy resource discovery ---------------- */
@@ -615,19 +619,24 @@ static int normalize_apc1_max_lvl(unsigned int raw)
 	return 0;
 }
 
-static int select_zone(int sub_mc, struct zone_cfg *cfg)
+static int select_zone(int cur_zone, int sub_mc, struct zone_cfg *cfg)
 {
-	int z;
+	int hyst = max(zone_hyst_mc, 0);
+	int z = clamp(cur_zone, -1, NUM_ZONES - 1);
 
-	for (z = NUM_ZONES - 1; z >= 0; z--) {
-		if (sub_mc >= zone_sub_mc[z]) {
-			cfg->trip_mc = zone_trip_mc[z];
-			cfg->delay_ms = zone_delay_ms[z];
-			cfg->cooldown_ms = zone_cooldown_ms[z];
-			cfg->recover_ms = zone_recover_ms[z];
-			cfg->max_lvl = normalize_apc1_max_lvl(zone_max_lvl[z]);
-			return z;
-		}
+	while (z + 1 < NUM_ZONES && sub_mc >= zone_sub_mc[z + 1])
+		z++;
+
+	while (z >= 0 && sub_mc < zone_sub_mc[z] - hyst)
+		z--;
+
+	if (z >= 0) {
+		cfg->trip_mc = zone_trip_mc[z];
+		cfg->delay_ms = zone_delay_ms[z];
+		cfg->cooldown_ms = zone_cooldown_ms[z];
+		cfg->recover_ms = zone_recover_ms[z];
+		cfg->max_lvl = normalize_apc1_max_lvl(zone_max_lvl[z]);
+		return z;
 	}
 
 	/* Cold zone (Z-1): no new escalation, allow smooth recovery */
@@ -730,7 +739,7 @@ static void poll_work_fn(struct kthread_work *work)
 	sub_ema_mc = update_sub_ema_locked(raw_sub_mc, now_ns);
 	sample_feedforward_locked(now_ns);
 
-	zone = select_zone(sub_ema_mc, &zcfg);
+	zone = select_zone(bcap.last_zone, sub_ema_mc, &zcfg);
 	bcap.last_zone = zone;
 	bcap.last_t7_mc = trim7_mc;
 	memcpy(bcap.last_core_mc, core_mc, sizeof(core_mc));
