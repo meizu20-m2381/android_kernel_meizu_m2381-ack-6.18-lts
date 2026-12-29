@@ -31,6 +31,7 @@
  * Fragmentation score check interval for proactive compaction purposes.
  */
 #define HPAGE_FRAG_CHECK_INTERVAL_MSEC	(500)
+static unsigned int __read_mostly sysctl_compaction_proactiveness_order = 4;
 
 static inline void count_compact_event(enum vm_event_item item)
 {
@@ -1084,6 +1085,18 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
 			goto isolate_fail;
 
 		/*
+		 * During proactive compaction, skip folios that already meet
+		 * the target order to avoid pointless migration & TLB flushes.
+		 */
+		if (cc->proactive_compaction &&
+		    folio_order(folio) >=
+		    READ_ONCE(sysctl_compaction_proactiveness_order)) {
+			low_pfn += folio_nr_pages(folio) - 1;
+			folio_put(folio);
+			continue;
+		}
+
+		/*
 		 * Migration will fail if an anonymous page is pinned in memory,
 		 * so avoid taking lru_lock and isolating it unnecessarily in an
 		 * admittedly racy check.
@@ -1378,10 +1391,15 @@ static bool suitable_migration_source(struct compact_control *cc,
 	/*
 	 * Background compaction produces blocks for the zone at
 	 * large, with no particular allocation context. Allow all
-	 * block types, including CMA.
+	 * block types, including CMA, except skipping UNMOVABLE
+	 * blocks during proactive compaction to avoid fruitless scans.
 	 */
-	if (!cc->direct_compaction)
+	if (!cc->direct_compaction) {
+		if (cc->proactive_compaction &&
+		    get_pageblock_migratetype(page) == MIGRATE_UNMOVABLE)
+			return false;
 		return true;
+	}
 
 	block_mt = get_pageblock_migratetype(page);
 
@@ -1945,8 +1963,9 @@ static int sysctl_compact_unevictable_allowed __read_mostly = CONFIG_COMPACT_UNE
  * background. It takes values in the range [0, 100].
  */
 static unsigned int __read_mostly sysctl_compaction_proactiveness = 20;
-static unsigned int __read_mostly sysctl_compaction_proactiveness_order = 4;
 static const unsigned int sysctl_compaction_proactiveness_order_max = MAX_PAGE_ORDER;
+static unsigned int __read_mostly sysctl_compaction_proactiveness_min_mb = 32;
+static const unsigned int sysctl_compaction_proactiveness_min_mb_max = 1024;
 static int sysctl_extfrag_threshold = 500;
 static int __read_mostly sysctl_compact_memory;
 
@@ -2280,12 +2299,75 @@ static unsigned int fragmentation_score_wmark(bool low)
 	return low ? wmark_low : min(wmark_low + leeway, 100U);
 }
 
+static unsigned long proactive_order_free_pages(struct zone *zone)
+{
+	unsigned int order = READ_ONCE(sysctl_compaction_proactiveness_order);
+	unsigned long free_pages = 0;
+
+	for (; order < NR_PAGE_ORDERS; order++)
+		free_pages += data_race(zone->free_area[order].nr_free) << order;
+
+	return free_pages;
+}
+
+static unsigned long proactive_order_free_pages_node(pg_data_t *pgdat)
+{
+	unsigned long free_pages = 0;
+	int zoneid;
+
+	for (zoneid = 0; zoneid < MAX_NR_ZONES; zoneid++) {
+		struct zone *zone = &pgdat->node_zones[zoneid];
+
+		if (!populated_zone(zone))
+			continue;
+		free_pages += proactive_order_free_pages(zone);
+	}
+
+	return free_pages;
+}
+
+static bool proactive_zone_has_order0_headroom(struct zone *zone)
+{
+	unsigned int order = READ_ONCE(sysctl_compaction_proactiveness_order);
+
+	return zone_page_state(zone, NR_FREE_PAGES) >
+		low_wmark_pages(zone) + compact_gap(order);
+}
+
+static bool proactive_node_has_order0_headroom(pg_data_t *pgdat)
+{
+	int zoneid;
+
+	for (zoneid = 0; zoneid < MAX_NR_ZONES; zoneid++) {
+		struct zone *zone = &pgdat->node_zones[zoneid];
+
+		if (!populated_zone(zone))
+			continue;
+		if (proactive_zone_has_order0_headroom(zone))
+			return true;
+	}
+
+	return false;
+}
+
 static bool should_proactive_compact_node(pg_data_t *pgdat)
 {
+	unsigned int min_mb;
 	int wmark_high;
 
 	if (!sysctl_compaction_proactiveness || kswapd_is_running(pgdat))
 		return false;
+
+	min_mb = READ_ONCE(sysctl_compaction_proactiveness_min_mb);
+	if (min_mb) {
+		unsigned long min_pages =
+			(unsigned long)min_mb << (20 - PAGE_SHIFT);
+
+		if (!proactive_node_has_order0_headroom(pgdat))
+			return false;
+
+		return proactive_order_free_pages_node(pgdat) < min_pages;
+	}
 
 	wmark_high = fragmentation_score_wmark(false);
 	return fragmentation_score_node(pgdat) > wmark_high;
@@ -2320,12 +2402,28 @@ static enum compact_result __compact_finished(struct compact_control *cc)
 	}
 
 	if (cc->proactive_compaction) {
+		unsigned int min_mb;
 		int score, wmark_low;
 		pg_data_t *pgdat;
 
 		pgdat = cc->zone->zone_pgdat;
 		if (kswapd_is_running(pgdat))
 			return COMPACT_PARTIAL_SKIPPED;
+
+		min_mb = READ_ONCE(sysctl_compaction_proactiveness_min_mb);
+		if (min_mb) {
+			unsigned long target_pages =
+				((unsigned long)min_mb << (20 - PAGE_SHIFT)) * 2;
+
+			if (proactive_order_free_pages_node(pgdat) >= target_pages)
+				ret = COMPACT_SUCCESS;
+			else if (!proactive_zone_has_order0_headroom(cc->zone))
+				ret = COMPACT_PARTIAL_SKIPPED;
+			else
+				ret = COMPACT_CONTINUE;
+
+			goto out;
+		}
 
 		score = fragmentation_score_zone(cc->zone);
 		wmark_low = fragmentation_score_wmark(true);
@@ -3342,18 +3440,37 @@ static int kcompactd(void *p)
 		 */
 		timeout = default_timeout;
 		if (should_proactive_compact_node(pgdat)) {
-			unsigned int prev_score, score;
+			unsigned int min_mb =
+				READ_ONCE(sysctl_compaction_proactiveness_min_mb);
 
-			prev_score = fragmentation_score_node(pgdat);
-			compact_node(pgdat, true);
-			score = fragmentation_score_node(pgdat);
-			/*
-			 * Defer proactive compaction if the fragmentation
-			 * score did not go down i.e. no progress made.
-			 */
-			if (unlikely(score >= prev_score))
-				timeout =
-				   default_timeout << COMPACT_MAX_DEFER_SHIFT;
+			if (min_mb) {
+				unsigned long min_pages =
+					(unsigned long)min_mb << (20 - PAGE_SHIFT);
+				unsigned long target_pages = min_pages * 2;
+				unsigned long prev_free, cur_free;
+
+				prev_free = proactive_order_free_pages_node(pgdat);
+				compact_node(pgdat, true);
+				cur_free = proactive_order_free_pages_node(pgdat);
+				if (cur_free < target_pages &&
+				    (cur_free <= prev_free ||
+				     cur_free - prev_free < (min_pages >> 2)))
+					timeout =
+					   default_timeout << COMPACT_MAX_DEFER_SHIFT;
+			} else {
+				unsigned int prev_score, score;
+
+				prev_score = fragmentation_score_node(pgdat);
+				compact_node(pgdat, true);
+				score = fragmentation_score_node(pgdat);
+				/*
+				 * Defer proactive compaction if the fragmentation
+				 * score did not go down i.e. no progress made.
+				 */
+				if (unlikely(score >= prev_score))
+					timeout =
+					   default_timeout << COMPACT_MAX_DEFER_SHIFT;
+			}
 		}
 		if (unlikely(pgdat->proactive_compact_trigger))
 			pgdat->proactive_compact_trigger = false;
@@ -3442,6 +3559,15 @@ static const struct ctl_table vm_compaction[] = {
 		.proc_handler	= proc_douintvec_minmax,
 		.extra1		= SYSCTL_ONE,
 		.extra2		= (void *)&sysctl_compaction_proactiveness_order_max,
+	},
+	{
+		.procname	= "compaction_proactiveness_min_mb",
+		.data		= &sysctl_compaction_proactiveness_min_mb,
+		.maxlen		= sizeof(sysctl_compaction_proactiveness_min_mb),
+		.mode		= 0644,
+		.proc_handler	= proc_douintvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= (void *)&sysctl_compaction_proactiveness_min_mb_max,
 	},
 	{
 		.procname	= "extfrag_threshold",
