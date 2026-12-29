@@ -157,6 +157,7 @@ struct walt_task_struct {
 	int				new_cpu;
 	u8				enqueue_after_migration;
 	u8				hung_detect_status;
+	u8				pending_wake_ravg;
 	int				pipeline_cpu;
 	cpumask_t			reduce_mask;
 	u64				mark_start_birth_ts;

@@ -3085,6 +3085,7 @@ static void init_new_task_load(struct task_struct *p)
 	wts->prev_cpu = raw_smp_processor_id();
 	wts->new_cpu = -1;
 	wts->enqueue_after_migration = 0;
+	wts->pending_wake_ravg = 0;
 	wts->mark_start = 0;
 	wts->window_start = 0;
 	wts->sum = 0;
@@ -5668,6 +5669,11 @@ static void android_rvh_enqueue_task(void *unused, struct rq *rq,
 	}
 
 	wallclock = walt_rq_clock(rq);
+	if (unlikely(wts->pending_wake_ravg)) {
+		wts->pending_wake_ravg = 0;
+		walt_update_task_ravg(p, rq, TASK_WAKE, wallclock, 0);
+		note_task_waking(p, wallclock);
+	}
 	if (wts->enqueue_after_migration != 0) {
 		wallclock = walt_sched_clock();
 		migrate_busy_time_addition(p, cpu_of(rq), wallclock);
@@ -5709,11 +5715,10 @@ static void android_rvh_enqueue_task(void *unused, struct rq *rq,
 		}
 	}
 
-	if (num_sched_clusters >= 2) {
+	if (num_sched_clusters >= 2 && is_max_possible_cluster_cpu(rq->cpu)) {
 		mid_cluster_cpu = cpumask_first(
 				&cpu_array[0][num_sched_clusters - 2]);
-		if (is_max_possible_cluster_cpu(rq->cpu) &&
-				!task_fits_max(p, mid_cluster_cpu)) {
+		if (!task_fits_max(p, mid_cluster_cpu)) {
 			if (!per_cpu(big_task_pid, rq->cpu))
 				per_cpu(big_task_pid, rq->cpu) = p->pid;
 			else if (p->pid != per_cpu(big_task_pid, rq->cpu))
@@ -5861,10 +5866,6 @@ static void android_rvh_try_to_wake_up(void *unused, struct task_struct *p)
 		return;
 
 	get_entry_instr(TRY_TO_WAKE_UP);
-	rq_lock_irqsave(rq, &rf);
-	old_load = task_load(p);
-	wallclock = walt_sched_clock();
-
 	/*
 	 * Once task does a sleep(not the yield induce sleep)
 	 * reset the flag, to ensure task is no longer qualified
@@ -5876,17 +5877,37 @@ static void android_rvh_try_to_wake_up(void *unused, struct task_struct *p)
 	else
 		wts->yield_state &= YIELD_CNT_MASK;
 
+	/*
+	 * Fast path for pinned single-CPU non-RTG tasks staying on their
+	 * current CPU: select_task_rq() skips EAS and won't consult demand,
+	 * so defer TASK_WAKE into android_rvh_enqueue_task() where rq->lock
+	 * is already held, avoiding a redundant remote rq_lock round-trip.
+	 */
+	if (p->nr_cpus_allowed == 1 && !p->in_iowait &&
+	    !p->se.sched_delayed && !READ_ONCE(wts->grp) &&
+	    cpumask_first(p->cpus_ptr) == task_cpu(p)) {
+		wts->pending_wake_ravg = 1;
+		update_instruction_data(TRY_TO_WAKE_UP);
+		return;
+	}
+
+	rq_lock_irqsave(rq, &rf);
+	old_load = task_load(p);
+	wallclock = walt_sched_clock();
+
 	if (walt_is_idle_task(rq->curr) && p->in_iowait)
 		walt_update_task_ravg(rq->curr, rq, TASK_UPDATE, wallclock, 0);
 	walt_update_task_ravg(p, rq, TASK_WAKE, wallclock, 0);
 	note_task_waking(p, wallclock);
 	rq_unlock_irqrestore(rq, &rf);
 
-	rcu_read_lock();
-	grp = task_related_thread_group(p);
-	if (should_update_preferred_cluster(grp, p, old_load, false, wallclock))
-		set_preferred_cluster(grp, wallclock);
-	rcu_read_unlock();
+	if (READ_ONCE(wts->grp)) {
+		rcu_read_lock();
+		grp = task_related_thread_group(p);
+		if (should_update_preferred_cluster(grp, p, old_load, false, wallclock))
+			set_preferred_cluster(grp, wallclock);
+		rcu_read_unlock();
+	}
 	update_instruction_data(TRY_TO_WAKE_UP);
 }
 
