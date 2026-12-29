@@ -1267,6 +1267,7 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 	struct walt_task_struct *wts;
 	int pipeline_cpu;
 	bool force_energy_eval = false;
+	bool orig_sync = !!sync;
 
 	if (walt_is_many_wakeup(sibling_count_hint) && prev_cpu != cpu &&
 			cpumask_test_cpu(prev_cpu, p->cpus_ptr))
@@ -1374,6 +1375,32 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 				    cpumask_test_cpu(start_cpu, &cpu_array[0][num_sched_clusters - 1]) &&
 				    per_cpu(walt_rq, start_cpu).num_mvp_tasks > 0)
 					cpu_ok = true;
+
+				/* Do not pull A715-preferring heavy tasks down onto A710 */
+				if (cpu_ok && cpu_cluster(cpu)->id == 1 &&
+				    is_mid_a710_cpu(cpu) &&
+				    walt_mid_core_pref(p, task_util(p)) > 0)
+					cpu_ok = false;
+
+				/*
+				 * For non-WF_SYNC or heavy parallel tasks, only handoff
+				 * when the target cluster has no other idle CPU available.
+				 */
+				if (cpu_ok && !(orig_sync && wts->demand_scaled < 200)) {
+					int c;
+
+					for_each_cpu(c, &cpu_cluster(cpu)->cpus) {
+						if (c == cpu)
+							continue;
+						if (cpu_active(c) && !cpu_halted(c) &&
+						    !is_reserved(c) &&
+						    available_idle_cpu(c) &&
+						    cpumask_test_cpu(c, p->cpus_ptr)) {
+							cpu_ok = false;
+							break;
+						}
+					}
+				}
 
 				if (cpu_ok) {
 					wts->sync_handoff_enq_ts = now;

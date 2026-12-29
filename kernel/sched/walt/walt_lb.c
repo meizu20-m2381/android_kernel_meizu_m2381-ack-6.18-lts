@@ -971,8 +971,7 @@ static void walt_newidle_balance(struct rq *this_rq,
 			int pcpu = cpumask_first(&sched_cluster[num_sched_clusters - 1]->cpus);
 			unsigned int prun = READ_ONCE(cpu_rq(pcpu)->cfs.h_nr_runnable);
 
-			prime_queued = (prun >= 2 &&
-					prun > READ_ONCE(per_cpu(walt_rq, pcpu).num_mvp_tasks));
+			prime_queued = (prun >= 2);
 		}
 
 		if (!force_overload && !READ_ONCE(this_rq->rd->overloaded) && !prime_queued)
