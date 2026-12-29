@@ -16,7 +16,7 @@
 #include <linux/module.h>
 #include <linux/percpu.h>
 #include <linux/power_supply.h>
-#include <linux/ratelimit.h>
+#include <linux/suspend.h>
 #include <linux/string.h>
 #include <linux/thermal.h>
 #include <linux/tracepoint.h>
@@ -85,6 +85,39 @@ static int prev_bcl[3] = { -1, -1, -1 };
 static struct work_struct diag_work;
 static atomic64_t last_periodic_ns;
 static atomic_t pending_lmh_cpu; /* -1: periodic/none, >=0: CPU that entered LMH */
+static atomic_t watch_suspended;
+static struct notifier_block watch_pm_nb;
+
+/*
+ * Lockless, NMI/rq-lock safe ratelimiter for scheduler hot-path tracepoints.
+ * Avoids ___ratelimit() which internally invokes printk() and can deadlock
+ * when called under rq->__lock + IRQs disabled.
+ */
+struct watch_rl {
+	atomic64_t last_ns;
+	atomic_t suppressed;
+};
+
+static struct watch_rl rl_ipc = { ATOMIC64_INIT(0), ATOMIC_INIT(0) };
+static struct watch_rl rl_uncap = { ATOMIC64_INIT(0), ATOMIC_INIT(0) };
+static struct watch_rl rl_lmh_step = { ATOMIC64_INIT(0), ATOMIC_INIT(0) };
+
+static bool watch_rl_allow(struct watch_rl *rl, u64 min_interval_ns, int *sup_out)
+{
+	u64 now = ktime_get_mono_fast_ns();
+	u64 prev = atomic64_read(&rl->last_ns);
+
+	if (prev && now >= prev && (now - prev) < min_interval_ns) {
+		atomic_inc(&rl->suppressed);
+		return false;
+	}
+	if (atomic64_cmpxchg(&rl->last_ns, prev, now) != prev) {
+		atomic_inc(&rl->suppressed);
+		return false;
+	}
+	*sup_out = atomic_xchg(&rl->suppressed, 0);
+	return true;
+}
 
 static int cpu_to_cluster(int cpu)
 {
@@ -202,6 +235,9 @@ static void diag_work_fn(struct work_struct *work)
 	unsigned int r0, r3, r7, cap0, cap3, cap7, hw3, hw7;
 	const char *cause = "PERIODIC";
 	bool sw_cap = false;
+
+	if (atomic_read(&watch_suspended))
+		return;
 
 	lmh_cpu = atomic_xchg(&pending_lmh_cpu, -1);
 	if (lmh_cpu < 0 && !READ_ONCE(log_temp))
@@ -342,7 +378,7 @@ static void diag_work_fn(struct work_struct *work)
 
 static void schedule_lmh_diag(int cpu)
 {
-	if (!READ_ONCE(log_temp))
+	if (!READ_ONCE(log_temp) || atomic_read(&watch_suspended))
 		return;
 	atomic_set(&pending_lmh_cpu, cpu);
 	schedule_work(&diag_work);
@@ -352,7 +388,7 @@ static void maybe_schedule_periodic_diag(void)
 {
 	u64 now, prev, min_ns;
 
-	if (!READ_ONCE(log_temp))
+	if (!READ_ONCE(log_temp) || atomic_read(&watch_suspended))
 		return;
 
 	now = ktime_get_ns();
@@ -368,45 +404,47 @@ static void maybe_schedule_periodic_diag(void)
 
 static void probe_hw_pressure(void *data, int cpu, unsigned long pressure)
 {
-	int cid;
+	int cid, sup;
 	u64 now;
 	unsigned int hw_mhz;
 
-	if (!READ_ONCE(log_lmh))
+	if (!READ_ONCE(log_lmh) || atomic_read(&watch_suspended))
 		return;
 
 	cid = cpu_to_cluster(cpu);
-	now = ktime_get_ns();
+	now = ktime_get_mono_fast_ns();
 	hw_mhz = hw_pressure_to_mhz(cpu, pressure);
 
 	if (pressure > 0) {
-		if (!lmh_active[cid]) {
-			lmh_active[cid] = true;
-			lmh_enter_ns[cid] = now;
-			lmh_min_mhz[cid] = hw_mhz;
-			lmh_last_press[cid] = pressure;
-			pr_info(WATCH_TAG ": [LMH ENTER] c%d hw~%uMHz (press=%lu) req=%u/%u/%uMHz sw_max=%u/%u/%uMHz\n",
-				cpu, hw_mhz, pressure,
-				read_req_mhz(0), read_req_mhz(3), read_req_mhz(7),
-				read_sw_max_mhz(0), read_sw_max_mhz(3), read_sw_max_mhz(7));
+		if (!READ_ONCE(lmh_active[cid])) {
+			WRITE_ONCE(lmh_active[cid], true);
+			WRITE_ONCE(lmh_enter_ns[cid], now);
+			WRITE_ONCE(lmh_min_mhz[cid], hw_mhz);
+			WRITE_ONCE(lmh_last_press[cid], pressure);
+			printk_deferred(KERN_INFO WATCH_TAG ": [LMH ENTER] c%d hw~%uMHz (press=%lu) req=%u/%u/%uMHz sw_max=%u/%u/%uMHz\n",
+					cpu, hw_mhz, pressure,
+					read_req_mhz(0), read_req_mhz(3), read_req_mhz(7),
+					read_sw_max_mhz(0), read_sw_max_mhz(3), read_sw_max_mhz(7));
 			schedule_lmh_diag(cpu);
-		} else if (pressure != lmh_last_press[cid]) {
-			lmh_last_press[cid] = pressure;
-			if (hw_mhz < lmh_min_mhz[cid])
-				lmh_min_mhz[cid] = hw_mhz;
-			pr_info_ratelimited(WATCH_TAG ": [LMH STEP]  c%d hw~%uMHz (press=%lu) req=%u/%u/%uMHz\n",
-					    cpu, hw_mhz, pressure,
-					    read_req_mhz(0), read_req_mhz(3), read_req_mhz(7));
+		} else if (pressure != READ_ONCE(lmh_last_press[cid])) {
+			WRITE_ONCE(lmh_last_press[cid], pressure);
+			if (hw_mhz < READ_ONCE(lmh_min_mhz[cid]))
+				WRITE_ONCE(lmh_min_mhz[cid], hw_mhz);
+			if (watch_rl_allow(&rl_lmh_step, 500ULL * NSEC_PER_MSEC, &sup))
+				printk_deferred(KERN_INFO WATCH_TAG ": [LMH STEP]  c%d hw~%uMHz (press=%lu) req=%u/%u/%uMHz (sup=%d)\n",
+						cpu, hw_mhz, pressure,
+						read_req_mhz(0), read_req_mhz(3), read_req_mhz(7), sup);
 		}
-	} else if (lmh_active[cid]) {
-		u64 dur_ms = (now - lmh_enter_ns[cid]) / NSEC_PER_MSEC;
+	} else if (READ_ONCE(lmh_active[cid])) {
+		u64 enter_ns = READ_ONCE(lmh_enter_ns[cid]);
+		u64 dur_ms = (now > enter_ns) ? (now - enter_ns) / NSEC_PER_MSEC : 0;
 
-		lmh_active[cid] = false;
-		lmh_last_press[cid] = 0;
-		pr_info(WATCH_TAG ": [LMH EXIT]  c%d dur=%llums%s min_hw~%uMHz req=%u/%u/%uMHz\n",
-			cpu, dur_ms, (dur_ms < 20) ? "(short_droop)" : "",
-			lmh_min_mhz[cid],
-			read_req_mhz(0), read_req_mhz(3), read_req_mhz(7));
+		WRITE_ONCE(lmh_active[cid], false);
+		WRITE_ONCE(lmh_last_press[cid], 0);
+		printk_deferred(KERN_INFO WATCH_TAG ": [LMH EXIT]  c%d dur=%llums%s min_hw~%uMHz req=%u/%u/%uMHz\n",
+				cpu, dur_ms, (dur_ms < 20) ? "(short_droop)" : "",
+				READ_ONCE(lmh_min_mhz[cid]),
+				read_req_mhz(0), read_req_mhz(3), read_req_mhz(7));
 	}
 }
 
@@ -415,21 +453,29 @@ static void probe_ipc_freq(void *data, int id, int cpu, int index,
 			   int curr_cpu, unsigned long ipc_cnt)
 {
 	u64 elap_ms;
+	int sup;
 
-	if (!READ_ONCE(log_ipc) || id < 0 || id >= NUM_CLUSTERS)
+	if (!READ_ONCE(log_ipc) || atomic_read(&watch_suspended) ||
+	    id < 0 || id >= NUM_CLUSTERS)
 		return;
 
-	if (last_ipc_idx[id] == index && last_ipc_freq[id] == freq)
+	if (READ_ONCE(last_ipc_idx[id]) == index &&
+	    READ_ONCE(last_ipc_freq[id]) == freq)
 		return;
 
-	last_ipc_idx[id] = index;
-	last_ipc_freq[id] = freq;
+	WRITE_ONCE(last_ipc_idx[id], index);
+	WRITE_ONCE(last_ipc_freq[id], freq);
+
+	if (!watch_rl_allow(&rl_ipc, 500ULL * NSEC_PER_MSEC, &sup))
+		return;
+
 	elap_ms = (deactivate_ns && time > deactivate_ns) ?
 		  (time - deactivate_ns) / NSEC_PER_MSEC : 0;
 
-	pr_info_ratelimited(WATCH_TAG ": [IPC] cl%d(c%d) idx=%d cap=%uMHz deact_elap=%llums ipc=%lu req=%u/%u/%uMHz\n",
-			    id, cpu, index, freq / 1000, elap_ms, ipc_cnt,
-			    read_req_mhz(0), read_req_mhz(3), read_req_mhz(7));
+	/* Called under rq->__lock + wg_policy->update_lock + IRQs off: must use printk_deferred */
+	printk_deferred(KERN_INFO WATCH_TAG ": [IPC] cl%d(c%d) idx=%d cap=%uMHz deact_elap=%llums ipc=%lu req=%u/%u/%uMHz (sup=%d)\n",
+			id, cpu, index, freq / 1000, elap_ms, ipc_cnt,
+			read_req_mhz(0), read_req_mhz(3), read_req_mhz(7), sup);
 }
 
 static void probe_sched_freq_uncap(void *data, int id, int nr_big,
@@ -437,22 +483,28 @@ static void probe_sched_freq_uncap(void *data, int id, int nr_big,
 				   uint32_t cluster_active_reason,
 				   unsigned long max_cap, int max_reason)
 {
-	if (!READ_ONCE(log_uncap) || id < 0 || id >= NUM_CLUSTERS)
+	int sup;
+
+	if (!READ_ONCE(log_uncap) || atomic_read(&watch_suspended) ||
+	    id < 0 || id >= NUM_CLUSTERS)
 		return;
 
-	if (last_uncap_reasons[id] == reasons &&
-	    last_uncap_active[id] == cluster_active_reason &&
-	    last_uncap_max_rsn[id] == max_reason)
+	if (READ_ONCE(last_uncap_reasons[id]) == reasons &&
+	    READ_ONCE(last_uncap_active[id]) == cluster_active_reason &&
+	    READ_ONCE(last_uncap_max_rsn[id]) == max_reason)
 		return;
 
-	last_uncap_reasons[id] = reasons;
-	last_uncap_active[id] = cluster_active_reason;
-	last_uncap_max_rsn[id] = max_reason;
+	WRITE_ONCE(last_uncap_reasons[id], reasons);
+	WRITE_ONCE(last_uncap_active[id], cluster_active_reason);
+	WRITE_ONCE(last_uncap_max_rsn[id], max_reason);
 
-	pr_info_ratelimited(WATCH_TAG ": [UNCAP] cl%d nr_big=%d rsn=0x%x act=0x%x max_cap=%lu max_rsn=%d req=%u/%u/%uMHz\n",
-			    id, nr_big, reasons, cluster_active_reason,
-			    max_cap, max_reason,
-			    read_req_mhz(0), read_req_mhz(3), read_req_mhz(7));
+	if (!watch_rl_allow(&rl_uncap, 500ULL * NSEC_PER_MSEC, &sup))
+		return;
+
+	printk_deferred(KERN_INFO WATCH_TAG ": [UNCAP] cl%d nr_big=%d rsn=0x%x act=0x%x max_cap=%lu max_rsn=%d req=%u/%u/%uMHz (sup=%d)\n",
+			id, nr_big, reasons, cluster_active_reason,
+			max_cap, max_reason,
+			read_req_mhz(0), read_req_mhz(3), read_req_mhz(7), sup);
 }
 
 static void probe_thermal_temp(void *data, struct thermal_zone_device *tz)
@@ -483,6 +535,23 @@ static void lookup_tracepoints(struct tracepoint *tp, void *priv)
 		tp_thermal_temp = tp;
 }
 
+static int watch_pm_notify(struct notifier_block *nb,
+			   unsigned long action, void *data)
+{
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+		atomic_set(&watch_suspended, 1);
+		cancel_work_sync(&diag_work);
+		break;
+	case PM_POST_SUSPEND:
+		atomic_set(&watch_suspended, 0);
+		break;
+	default:
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
 static int __init m2381_perf_watch_init(void)
 {
 	int ret = 0, hooked = 0;
@@ -490,6 +559,7 @@ static int __init m2381_perf_watch_init(void)
 	INIT_WORK(&diag_work, diag_work_fn);
 	atomic64_set(&last_periodic_ns, 0);
 	atomic_set(&pending_lmh_cpu, -1);
+	atomic_set(&watch_suspended, 0);
 
 	for_each_kernel_tracepoint(lookup_tracepoints, NULL);
 
@@ -531,6 +601,9 @@ static int __init m2381_perf_watch_init(void)
 		return -ENODEV;
 	}
 
+	watch_pm_nb.notifier_call = watch_pm_notify;
+	register_pm_notifier(&watch_pm_nb);
+
 	pr_info(WATCH_TAG ": loaded (hooks: lmh=%d ipc=%d uncap=%d therm=%d)\n",
 		!!tp_hw_pressure, !!tp_ipc_freq,
 		!!tp_sched_freq_uncap, !!tp_thermal_temp);
@@ -552,6 +625,8 @@ static void __exit m2381_perf_watch_exit(void)
 		tracepoint_probe_unregister(tp_thermal_temp,
 					    probe_thermal_temp, NULL);
 
+	unregister_pm_notifier(&watch_pm_nb);
+	atomic_set(&watch_suspended, 1);
 	tracepoint_synchronize_unregister();
 	cancel_work_sync(&diag_work);
 	pr_info(WATCH_TAG ": unloaded\n");

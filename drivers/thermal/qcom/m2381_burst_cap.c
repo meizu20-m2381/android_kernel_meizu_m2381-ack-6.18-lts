@@ -868,11 +868,12 @@ static int param_set_enable(const char *val, const struct kernel_param *kp)
 		return 0;
 
 	if (!enable && prev) {
-		hrtimer_cancel(&bcap.poll_timer);
-		kthread_flush_work(&bcap.poll_work);
 		mutex_lock(&bcap.lock);
 		release_all_caps_locked();
 		mutex_unlock(&bcap.lock);
+		hrtimer_cancel(&bcap.poll_timer);
+		kthread_flush_work(&bcap.poll_work);
+		hrtimer_cancel(&bcap.poll_timer);
 		pr_info("disabled; all caps released\n");
 	} else if (enable && !prev) {
 		mutex_lock(&bcap.lock);
@@ -940,12 +941,13 @@ static int bcap_pm_notify(struct notifier_block *nb,
 {
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
-		WRITE_ONCE(bcap.suspended, true);
-		hrtimer_cancel(&bcap.poll_timer);
-		kthread_flush_work(&bcap.poll_work);
 		mutex_lock(&bcap.lock);
+		WRITE_ONCE(bcap.suspended, true);
 		release_all_caps_locked();
 		mutex_unlock(&bcap.lock);
+		hrtimer_cancel(&bcap.poll_timer);
+		kthread_flush_work(&bcap.poll_work);
+		hrtimer_cancel(&bcap.poll_timer);
 		break;
 	case PM_POST_SUSPEND:
 		mutex_lock(&bcap.lock);
