@@ -311,6 +311,11 @@ struct memlat_dev_data {
 	unsigned int    *max_cpu_freq_array;
 };
 
+static bool force_cpucp;
+module_param(force_cpucp, bool, 0444);
+MODULE_PARM_DESC(force_cpucp,
+		 "Override qcom,sampling-enabled monitors to run on CPUCP via SCMI (cmdline: memlat.force_cpucp=1)");
+
 static struct memlat_dev_data		*memlat_data;
 static DEFINE_PER_CPU(struct cpu_stats *, sampling_stats);
 static DEFINE_MUTEX(memlat_lock);
@@ -2711,6 +2716,8 @@ int cpucp_memlat_init(struct scmi_device *sdev)
 		if (ret < 0)
 			pr_err("Error in starting the mem group timer %d\n", ret);
 	}
+	pr_info("cpucp_memlat_init done (force_cpucp=%d, timer_started=%d, ret=%d)\n",
+		force_cpucp, start_cpucp_timer, ret);
 	goto memlat_unlock;
 
 mons_unlock:
@@ -3037,26 +3044,36 @@ static int memlat_mon_probe(struct platform_device *pdev)
 
 	num_cpus = cpumask_weight(&mon->cpus);
 
-	if (of_property_read_bool(dev->of_node, "qcom,sampling-enabled")) {
-		mutex_lock(&memlat_lock);
-		if (!memlat_data->sampling_enabled) {
-			ret = memlat_sampling_init();
-			if (ret < 0) {
-				mutex_unlock(&memlat_lock);
-				return ret;
-			}
-			memlat_data->sampling_enabled = true;
+	{
+		bool use_sampling = of_property_read_bool(dev->of_node, "qcom,sampling-enabled");
+		bool use_cpucp = of_property_read_bool(dev->of_node, "qcom,cpucp-enabled");
+
+		if (force_cpucp && use_sampling) {
+			use_cpucp = true;
+			use_sampling = false;
 		}
-		mutex_unlock(&memlat_lock);
-		mon->type |= SAMPLING_MON;
-	}
 
-	if (of_property_read_bool(dev->of_node, "qcom,threadlat-enabled"))
-		mon->type |= THREADLAT_MON;
+		if (use_sampling) {
+			mutex_lock(&memlat_lock);
+			if (!memlat_data->sampling_enabled) {
+				ret = memlat_sampling_init();
+				if (ret < 0) {
+					mutex_unlock(&memlat_lock);
+					return ret;
+				}
+				memlat_data->sampling_enabled = true;
+			}
+			mutex_unlock(&memlat_lock);
+			mon->type |= SAMPLING_MON;
+		}
 
-	if (of_property_read_bool(dev->of_node, "qcom,cpucp-enabled")) {
-		mon->type |= CPUCP_MON;
-		memlat_grp->cpucp_enabled = true;
+		if (of_property_read_bool(dev->of_node, "qcom,threadlat-enabled"))
+			mon->type |= THREADLAT_MON;
+
+		if (use_cpucp) {
+			mon->type |= CPUCP_MON;
+			memlat_grp->cpucp_enabled = true;
+		}
 	}
 
 	if (!mon->type) {
