@@ -4605,7 +4605,7 @@ static inline void irq_work_restrict_to_mig_clusters(cpumask_t *lock_cpus)
 	}
 }
 
-static DEFINE_PER_CPU(bool, sf_cap_busy_active);
+static bool sf_cap_busy_active[MAX_CLUSTERS];
 
 unsigned int walt_cpu_wall_busy_pct_lockless(int cpu)
 {
@@ -4665,13 +4665,14 @@ bool walt_cpu_wall_busy_exceeds_pct_lockless(int cpu, unsigned int thresh_pct)
 bool walt_sf_cap_update_busy_gate(int cpu)
 {
 	struct walt_sched_cluster *cluster = cpu_cluster(cpu);
-	bool old_active = READ_ONCE(per_cpu(sf_cap_busy_active, cpu));
-	unsigned int enter_pct, exit_pct, pct;
-	bool new_active;
+	unsigned int enter_pct, exit_pct, pct = 0;
+	bool old_active, new_active;
+	int c;
 
 	if (!cluster || cluster->id < 0 || cluster->id >= MAX_CLUSTERS)
 		return false;
 
+	old_active = READ_ONCE(sf_cap_busy_active[cluster->id]);
 	enter_pct = READ_ONCE(sysctl_sched_sf_cap_busy_enter_pct[cluster->id]);
 	exit_pct = READ_ONCE(sysctl_sched_sf_cap_busy_exit_pct[cluster->id]);
 
@@ -4681,12 +4682,17 @@ bool walt_sf_cap_update_busy_gate(int cpu)
 	} else {
 		if (exit_pct > enter_pct)
 			exit_pct = enter_pct;
-		pct = walt_cpu_wall_busy_pct_lockless(cpu);
+		for_each_cpu(c, &cluster->cpus) {
+			unsigned int c_pct = walt_cpu_wall_busy_pct_lockless(c);
+
+			if (c_pct > pct)
+				pct = c_pct;
+		}
 		new_active = old_active ? (pct >= exit_pct) : (pct > enter_pct);
 	}
 
 	if (new_active != old_active) {
-		WRITE_ONCE(per_cpu(sf_cap_busy_active, cpu), new_active);
+		WRITE_ONCE(sf_cap_busy_active[cluster->id], new_active);
 		return true;
 	}
 	return false;
@@ -4908,7 +4914,8 @@ static void __update_cpu_capacity_helper(int cpu, bool update_ema)
 
 	limit_freq = base_limit;
 	walt_sf_cap_update_busy_gate(cpu);
-	if (READ_ONCE(per_cpu(sf_cap_busy_active, cpu)) &&
+	if (cluster->id >= 0 && cluster->id < MAX_CLUSTERS &&
+	    READ_ONCE(sf_cap_busy_active[cluster->id]) &&
 	    cluster->walt_internal_freq_limit < limit_freq) {
 		limit_freq = cluster->walt_internal_freq_limit;
 		if (real_freq > limit_freq)

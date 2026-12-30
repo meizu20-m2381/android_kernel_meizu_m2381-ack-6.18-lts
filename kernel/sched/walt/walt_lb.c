@@ -1009,7 +1009,7 @@ static void walt_newidle_balance(struct rq *this_rq,
 		 *   Big should help small ONLY is mifit is present.
 		 *   Same capacity cpus should help each other
 		 */
-		if (!enough_idle) {
+		if (!enough_idle && !same_cluster(this_cpu, busy_cpu)) {
 			bool allow_prime_to_mid =
 				(wrq->cluster->id > 0 &&
 				 src_cluster_id == num_sched_clusters - 1 &&

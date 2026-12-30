@@ -426,8 +426,10 @@ void update_smart_freq_capacities_one_cluster(struct walt_sched_cluster *cluster
 		for_each_cpu(cpu, &cluster->cpus)
 			update_cpu_capacity_helper(cpu);
 	} else if (cluster->walt_internal_freq_limit < cluster->max_possible_freq) {
-		for_each_cpu(cpu, &cluster->cpus) {
-			if (walt_sf_cap_update_busy_gate(cpu))
+		int first = cpumask_first(&cluster->cpus);
+
+		if (first < nr_cpu_ids && walt_sf_cap_update_busy_gate(first)) {
+			for_each_cpu(cpu, &cluster->cpus)
 				update_cpu_capacity_helper(cpu);
 		}
 	}

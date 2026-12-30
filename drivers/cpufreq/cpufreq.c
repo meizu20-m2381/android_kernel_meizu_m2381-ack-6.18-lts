@@ -199,6 +199,13 @@ void cpufreq_notify_real_freq_change(struct cpufreq_policy *policy,
 				    arch_scale_freq_ref(policy->cpu));
 
 	trace_android_rvh_cpufreq_transition(policy);
+
+	if (trace_cpu_frequency_enabled()) {
+		int cpu;
+
+		for_each_cpu(cpu, policy->cpus)
+			trace_cpu_frequency(latest_freq, cpu);
+	}
 }
 EXPORT_SYMBOL_GPL(cpufreq_notify_real_freq_change);
 
@@ -441,8 +448,12 @@ static void cpufreq_notify_transition(struct cpufreq_policy *policy,
 		pr_debug("FREQ: %u - CPUs: %*pbl\n", freqs->new,
 			 cpumask_pr_args(policy->cpus));
 
-		for_each_cpu(cpu, policy->cpus)
-			trace_cpu_frequency(freqs->new, cpu);
+		{
+			unsigned int trace_freq = cpufreq_policy_real_freq(policy) ?: freqs->new;
+
+			for_each_cpu(cpu, policy->cpus)
+				trace_cpu_frequency(trace_freq, cpu);
+		}
 
 		srcu_notifier_call_chain(&cpufreq_transition_notifier_list,
 					 CPUFREQ_POSTCHANGE, freqs);
@@ -2324,17 +2335,21 @@ unsigned int cpufreq_driver_fast_switch(struct cpufreq_policy *policy,
 	if (!freq)
 		return 0;
 
-	policy->cur = freq;
-	arch_set_freq_scale(policy->related_cpus,
-			    cpufreq_policy_real_freq(policy),
-			    arch_scale_freq_ref(policy->cpu));
-	cpufreq_stats_record_transition(policy, freq);
-	cpufreq_times_record_transition(policy, freq);
-	trace_android_rvh_cpufreq_transition(policy);
+	{
+		unsigned int real_freq = cpufreq_policy_real_freq(policy) ?: freq;
 
-	if (trace_cpu_frequency_enabled()) {
-		for_each_cpu(cpu, policy->cpus)
-			trace_cpu_frequency(freq, cpu);
+		policy->cur = freq;
+		arch_set_freq_scale(policy->related_cpus,
+				    real_freq,
+				    arch_scale_freq_ref(policy->cpu));
+		cpufreq_stats_record_transition(policy, freq);
+		cpufreq_times_record_transition(policy, freq);
+		trace_android_rvh_cpufreq_transition(policy);
+
+		if (trace_cpu_frequency_enabled()) {
+			for_each_cpu(cpu, policy->cpus)
+				trace_cpu_frequency(real_freq, cpu);
+		}
 	}
 
 	return freq;
