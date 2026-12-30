@@ -2545,7 +2545,7 @@ static int __maybe_unused arm_smmu_runtime_suspend(struct device *dev)
 
 static int __maybe_unused arm_smmu_pm_resume(struct device *dev)
 {
-	if (pm_runtime_suspended(dev))
+	if (pm_runtime_enabled(dev) && pm_runtime_suspended(dev))
 		return 0;
 
 	return arm_smmu_runtime_resume(dev);
@@ -2553,7 +2553,7 @@ static int __maybe_unused arm_smmu_pm_resume(struct device *dev)
 
 static int __maybe_unused arm_smmu_pm_suspend(struct device *dev)
 {
-	if (pm_runtime_suspended(dev))
+	if (pm_runtime_enabled(dev) && pm_runtime_suspended(dev))
 		return 0;
 
 	return arm_smmu_runtime_suspend(dev);

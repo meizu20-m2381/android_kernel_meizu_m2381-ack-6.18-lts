@@ -551,6 +551,7 @@ static int qcom_smmu_def_domain_type(struct device *dev)
 		return IOMMU_DOMAIN_IDENTITY;
 
 	if (dev->of_node &&
+	    of_device_is_compatible(dev->of_node, "qcom,ufshc") &&
 	    of_property_match_string(dev->of_node, "qcom,iommu-dma", "fastmap") >= 0)
 		return IOMMU_DOMAIN_DMA_FQ;
 
