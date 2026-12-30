@@ -1041,9 +1041,12 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
 		 */
 		if (PageCompound(page) && !cc->alloc_contig) {
 			const unsigned int order = compound_order(page);
+			const int target_order = cc->proactive_compaction ?
+				(int)READ_ONCE(sysctl_compaction_proactiveness_order) :
+				cc->order;
 
 			/* Skip based on page order and compaction target order. */
-			if (skip_isolation_on_order(order, cc->order)) {
+			if (skip_isolation_on_order(order, target_order)) {
 				if (order <= MAX_PAGE_ORDER) {
 					low_pfn += (1UL << order) - 1;
 					nr_scanned += (1UL << order) - 1;
@@ -1083,18 +1086,6 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
 		folio = folio_get_nontail_page(page);
 		if (unlikely(!folio))
 			goto isolate_fail;
-
-		/*
-		 * During proactive compaction, skip folios that already meet
-		 * the target order to avoid pointless migration & TLB flushes.
-		 */
-		if (cc->proactive_compaction &&
-		    folio_order(folio) >=
-		    READ_ONCE(sysctl_compaction_proactiveness_order)) {
-			low_pfn += folio_nr_pages(folio) - 1;
-			folio_put(folio);
-			continue;
-		}
 
 		/*
 		 * Migration will fail if an anonymous page is pinned in memory,
@@ -2318,7 +2309,7 @@ static unsigned long proactive_order_free_pages_node(pg_data_t *pgdat)
 	for (zoneid = 0; zoneid < MAX_NR_ZONES; zoneid++) {
 		struct zone *zone = &pgdat->node_zones[zoneid];
 
-		if (!populated_zone(zone))
+		if (!managed_zone(zone))
 			continue;
 		free_pages += proactive_order_free_pages(zone);
 	}
@@ -2329,9 +2320,13 @@ static unsigned long proactive_order_free_pages_node(pg_data_t *pgdat)
 static bool proactive_zone_has_order0_headroom(struct zone *zone)
 {
 	unsigned int order = READ_ONCE(sysctl_compaction_proactiveness_order);
+	unsigned long mark = low_wmark_pages(zone) + compact_gap(order);
+	unsigned long free_pages = zone_page_state(zone, NR_FREE_PAGES);
 
-	return zone_page_state(zone, NR_FREE_PAGES) >
-		low_wmark_pages(zone) + compact_gap(order);
+	if (zone->percpu_drift_mark && free_pages < zone->percpu_drift_mark)
+		free_pages = zone_page_state_snapshot(zone, NR_FREE_PAGES);
+
+	return __zone_watermark_ok(zone, 0, mark, zone_idx(zone), 0, free_pages);
 }
 
 static bool proactive_node_has_order0_headroom(pg_data_t *pgdat)
@@ -2341,7 +2336,7 @@ static bool proactive_node_has_order0_headroom(pg_data_t *pgdat)
 	for (zoneid = 0; zoneid < MAX_NR_ZONES; zoneid++) {
 		struct zone *zone = &pgdat->node_zones[zoneid];
 
-		if (!populated_zone(zone))
+		if (!managed_zone(zone))
 			continue;
 		if (proactive_zone_has_order0_headroom(zone))
 			return true;
@@ -3274,7 +3269,7 @@ static bool kcompactd_node_suitable(pg_data_t *pgdat)
 	return false;
 }
 
-static void kcompactd_do_work(pg_data_t *pgdat)
+static bool kcompactd_do_work(pg_data_t *pgdat)
 {
 	/*
 	 * With no special task, compact all zones so that a page of requested
@@ -3282,6 +3277,7 @@ static void kcompactd_do_work(pg_data_t *pgdat)
 	 */
 	int zoneid;
 	struct zone *zone;
+	bool compacted = false;
 	struct compact_control cc = {
 		.order = pgdat->kcompactd_max_order,
 		.search_order = pgdat->kcompactd_max_order,
@@ -3319,8 +3315,9 @@ static void kcompactd_do_work(pg_data_t *pgdat)
 			continue;
 
 		if (kthread_should_stop())
-			return;
+			return compacted;
 
+		compacted = true;
 		cc.zone = zone;
 		status = compact_zone(&cc, NULL);
 
@@ -3358,6 +3355,8 @@ static void kcompactd_do_work(pg_data_t *pgdat)
 		pgdat->kcompactd_max_order = 0;
 	if (pgdat->kcompactd_highest_zoneidx >= cc.highest_zoneidx)
 		pgdat->kcompactd_highest_zoneidx = pgdat->nr_zones - 1;
+
+	return compacted;
 }
 
 void wakeup_kcompactd(pg_data_t *pgdat, int order, int highest_zoneidx)
@@ -3413,25 +3412,28 @@ static int kcompactd(void *p)
 		if (!sysctl_compaction_proactiveness)
 			timeout = MAX_SCHEDULE_TIMEOUT;
 		trace_mm_compaction_kcompactd_sleep(pgdat->node_id);
-		if (wait_event_freezable_timeout(pgdat->kcompactd_wait,
-			kcompactd_work_requested(pgdat), timeout) &&
-			!pgdat->proactive_compact_trigger) {
+		{
+			unsigned long remaining =
+				wait_event_freezable_timeout(pgdat->kcompactd_wait,
+					kcompactd_work_requested(pgdat), timeout);
 
-			trace_android_vh_async_psi_bypass(&bypass);
-			if (!bypass)
-				psi_memstall_enter(&pflags);
-			kcompactd_do_work(pgdat);
-			if (!bypass)
-				psi_memstall_leave(&pflags);
-			/*
-			 * Reset the timeout value. The defer timeout from
-			 * proactive compaction is lost here but that is fine
-			 * as the condition of the zone changing substantionally
-			 * then carrying on with the previous defer interval is
-			 * not useful.
-			 */
-			timeout = default_timeout;
-			continue;
+			if (remaining && !pgdat->proactive_compact_trigger) {
+				bool compacted;
+
+				trace_android_vh_async_psi_bypass(&bypass);
+				if (!bypass)
+					psi_memstall_enter(&pflags);
+				compacted = kcompactd_do_work(pgdat);
+				if (!bypass)
+					psi_memstall_leave(&pflags);
+				/*
+				 * Only reset proactive backoff timeout if kcompactd
+				 * actually compacted a zone; skipped deferred wakeups
+				 * must preserve the remaining defer interval.
+				 */
+				timeout = compacted ? default_timeout : remaining;
+				continue;
+			}
 		}
 
 		/*

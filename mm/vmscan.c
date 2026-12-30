@@ -1061,6 +1061,7 @@ static int folio_inc_lru_refs_walk(struct folio *folio, struct lruvec *lruvec,
 	unsigned long max_seq;
 
 	do {
+		smp_rmb();
 		max_seq = READ_ONCE(lruvec->lrugen.max_seq);
 		max_gen = lru_gen_from_seq(max_seq);
 		old_gen = lru_get_gen_flags(old_flags);
@@ -1360,7 +1361,10 @@ retry:
 		bool keep = false;
 		bool try_release = false;
 
-		cond_resched();
+		if (need_resched()) {
+			swap_write_unplug(&plug);
+			cond_resched();
+		}
 
 		folio = lru_to_folio(folio_list);
 		list_del(&folio->lru);
@@ -1568,9 +1572,11 @@ retry:
 					 * We can free the unmapped pages without IO.
 					 */
 					if (data_race(!list_empty(&folio->_deferred_list) &&
-					    folio_test_partially_mapped(folio)) &&
-					    split_folio_to_list(folio, folio_list))
-						goto activate_locked;
+					    folio_test_partially_mapped(folio))) {
+						swap_write_unplug(&plug);
+						if (split_folio_to_list(folio, folio_list))
+							goto activate_locked;
+					}
 				}
 				if (folio_alloc_swap(folio, __GFP_HIGH | __GFP_NOWARN)) {
 					int __maybe_unused order = folio_order(folio);
@@ -1582,6 +1588,7 @@ retry:
 					if (bypass)
 						goto activate_locked;
 					/* Fallback to swap normal pages */
+					swap_write_unplug(&plug);
 					if (split_folio_to_list(folio, folio_list))
 						goto activate_locked;
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
@@ -8008,50 +8015,54 @@ void wakeup_kswapd(struct zone *zone, gfp_t gfp_flags, int order,
 	trace_android_vh_mm_customize_reclaim_idx(order, gfp_flags, NULL,
 						  &highest_zoneidx);
 
-	pgdat = zone->zone_pgdat;
+	{
+		int orig_order = order;
+
+		pgdat = zone->zone_pgdat;
 
 #ifdef CONFIG_COMPACTION
-	/*
-	 * Opportunistic high-order allocations (such as mTHP under defrag=defer)
-	 * should not wake kswapd to reclaim clean page cache when order-0 free
-	 * memory is healthy enough for compaction. Divert them to kcompactd; if
-	 * order-0 memory is genuinely low, cap kswapd's reclaim target to order 0.
-	 */
-	if (!defrag_mode && order > PAGE_ALLOC_COSTLY_ORDER &&
-	    !(gfp_flags & (__GFP_DIRECT_RECLAIM | __GFP_HIGH))) {
-		if (pgdat_order0_compact_ready(pgdat, order, highest_zoneidx)) {
-			wakeup_kcompactd(pgdat, order, highest_zoneidx);
-			return;
+		/*
+		 * Opportunistic high-order allocations (such as mTHP under defrag=defer)
+		 * should not wake kswapd to reclaim clean page cache when order-0 free
+		 * memory is healthy enough for compaction. Divert them to kcompactd; if
+		 * order-0 memory is genuinely low, cap kswapd's reclaim target to order 0.
+		 */
+		if (!defrag_mode && order > PAGE_ALLOC_COSTLY_ORDER &&
+		    !(gfp_flags & (__GFP_DIRECT_RECLAIM | __GFP_HIGH))) {
+			if (pgdat_order0_compact_ready(pgdat, order, highest_zoneidx)) {
+				wakeup_kcompactd(pgdat, order, highest_zoneidx);
+				return;
+			}
+			order = 0;
 		}
-		order = 0;
-	}
 #endif
 
-	curr_idx = READ_ONCE(pgdat->kswapd_highest_zoneidx);
+		curr_idx = READ_ONCE(pgdat->kswapd_highest_zoneidx);
 
-	if (curr_idx == MAX_NR_ZONES || curr_idx < highest_zoneidx)
-		WRITE_ONCE(pgdat->kswapd_highest_zoneidx, highest_zoneidx);
+		if (curr_idx == MAX_NR_ZONES || curr_idx < highest_zoneidx)
+			WRITE_ONCE(pgdat->kswapd_highest_zoneidx, highest_zoneidx);
 
-	if (READ_ONCE(pgdat->kswapd_order) < order)
-		WRITE_ONCE(pgdat->kswapd_order, order);
+		if (READ_ONCE(pgdat->kswapd_order) < order)
+			WRITE_ONCE(pgdat->kswapd_order, order);
 
-	if (!waitqueue_active(&pgdat->kswapd_wait))
-		return;
+		if (!waitqueue_active(&pgdat->kswapd_wait))
+			return;
 
-	/* Hopeless node, leave it to direct reclaim if possible */
-	if (atomic_read(&pgdat->kswapd_failures) >= MAX_RECLAIM_RETRIES ||
-	    (pgdat_balanced(pgdat, order, highest_zoneidx) &&
-	     !pgdat_watermark_boosted(pgdat, highest_zoneidx))) {
-		/*
-		 * There may be plenty of free memory available, but it's too
-		 * fragmented for high-order allocations.  Wake up kcompactd
-		 * and rely on compaction_suitable() to determine if it's
-		 * needed.  If it fails, it will defer subsequent attempts to
-		 * ratelimit its work.
-		 */
-		if (!(gfp_flags & __GFP_DIRECT_RECLAIM))
-			wakeup_kcompactd(pgdat, order, highest_zoneidx);
-		return;
+		/* Hopeless node, leave it to direct reclaim if possible */
+		if (atomic_read(&pgdat->kswapd_failures) >= MAX_RECLAIM_RETRIES ||
+		    (pgdat_balanced(pgdat, order, highest_zoneidx) &&
+		     !pgdat_watermark_boosted(pgdat, highest_zoneidx))) {
+			/*
+			 * There may be plenty of free memory available, but it's too
+			 * fragmented for high-order allocations.  Wake up kcompactd
+			 * and rely on compaction_suitable() to determine if it's
+			 * needed.  If it fails, it will defer subsequent attempts to
+			 * ratelimit its work.
+			 */
+			if (!(gfp_flags & __GFP_DIRECT_RECLAIM))
+				wakeup_kcompactd(pgdat, orig_order, highest_zoneidx);
+			return;
+		}
 	}
 
 	trace_mm_vmscan_wakeup_kswapd(pgdat->node_id, highest_zoneidx, order,

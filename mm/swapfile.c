@@ -3462,7 +3462,7 @@ struct swap_info_struct *swapfile_backing_attach(struct file *file)
 	}
 	maxpages = read_swap_header(sis, header, inode);
 	error = -EINVAL;
-	if (maxpages < 2)
+	if (maxpages < 2 || header->info.nr_badpages)
 		goto clear_swapfile;
 
 	sis->max = maxpages;

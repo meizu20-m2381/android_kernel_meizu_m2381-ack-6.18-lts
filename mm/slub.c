@@ -5635,8 +5635,71 @@ void kmem_cache_return_sheaf(struct kmem_cache *s, gfp_t gfp,
 	 * If the barn has too many full sheaves or we fail to refill the sheaf,
 	 * simply flush and free it.
 	 */
-	if (!barn || data_race(barn->nr_full) >= MAX_FULL_SHEAVES ||
-	    (!refill_sheaf_from_barn(s, sheaf) && refill_sheaf(s, sheaf, gfp))) {
+	if (!barn || data_race(barn->nr_full) >= MAX_FULL_SHEAVES) {
+		sheaf_flush_unused(s, sheaf);
+		free_empty_sheaf(s, sheaf);
+		return;
+	}
+
+	{
+		LIST_HEAD(to_free);
+		struct slab_sheaf *src, *tmp;
+		unsigned long flags;
+		bool stored = false;
+
+		spin_lock_irqsave(&barn->lock, flags);
+		if (barn->nr_full < MAX_FULL_SHEAVES) {
+			while (sheaf->size < s->sheaf_capacity) {
+				unsigned int to_move;
+
+				src = barn->sheaf_partial;
+				barn->sheaf_partial = NULL;
+				if (!src) {
+					if (!barn->nr_full)
+						break;
+					src = list_first_entry(&barn->sheaves_full,
+							       struct slab_sheaf, barn_list);
+					list_del(&src->barn_list);
+					barn->nr_full--;
+				}
+
+				to_move = min(s->sheaf_capacity - sheaf->size, src->size);
+				src->size -= to_move;
+				memcpy(&sheaf->objects[sheaf->size], &src->objects[src->size],
+				       to_move * sizeof(void *));
+				sheaf->size += to_move;
+
+				if (src->size) {
+					barn->sheaf_partial = src;
+				} else if (barn->nr_empty < MAX_EMPTY_SHEAVES) {
+					list_add(&src->barn_list, &barn->sheaves_empty);
+					barn->nr_empty++;
+				} else {
+					list_add(&src->barn_list, &to_free);
+				}
+			}
+
+			if (sheaf->size == s->sheaf_capacity) {
+				list_add(&sheaf->barn_list, &barn->sheaves_full);
+				barn->nr_full++;
+				stored = true;
+			}
+		}
+		spin_unlock_irqrestore(&barn->lock, flags);
+
+		list_for_each_entry_safe(src, tmp, &to_free, barn_list) {
+			list_del(&src->barn_list);
+			free_empty_sheaf(s, src);
+		}
+
+		if (stored) {
+			stat(s, BARN_PUT);
+			return;
+		}
+	}
+
+	if (data_race(barn->nr_full) >= MAX_FULL_SHEAVES ||
+	    refill_sheaf(s, sheaf, gfp)) {
 		sheaf_flush_unused(s, sheaf);
 		free_empty_sheaf(s, sheaf);
 		return;
