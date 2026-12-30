@@ -113,6 +113,9 @@ trip_point_temp_store(struct device *dev, struct device_attribute *attr,
 
 	guard(thermal_zone)(tz);
 
+	if (list_empty(&trip_to_trip_desc(trip)->thermal_instances))
+		trip_to_trip_desc(trip)->user_hyst = true;
+
 	if (temp == trip->temperature)
 		return count;
 
@@ -157,6 +160,9 @@ trip_point_hyst_store(struct device *dev, struct device_attribute *attr,
 		return -EINVAL;
 
 	guard(thermal_zone)(tz);
+
+	if (list_empty(&trip_to_trip_desc(trip)->thermal_instances))
+		trip_to_trip_desc(trip)->user_hyst = true;
 
 	if (hyst == trip->hysteresis)
 		return count;

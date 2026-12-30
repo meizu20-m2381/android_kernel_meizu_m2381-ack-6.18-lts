@@ -34,6 +34,7 @@ struct m2381_bw_thermal_hint {
 #ifdef CONFIG_M2381_BURST_CAP
 extern struct m2381_cpu_thermal_hint m2381_cpu_hints[M2381_THINT_NR_CPUS];
 extern struct m2381_bw_thermal_hint m2381_bw_hint;
+void m2381_burst_cap_on_walt_window(u64 window_start, u32 window_ns);
 
 static inline void m2381_thint_update_util(int cpu, u32 util)
 {
@@ -59,6 +60,7 @@ static inline void m2381_thint_update_bw_llcc(u32 mbps)
 static inline void m2381_thint_update_util(int cpu, u32 util) {}
 static inline void m2381_thint_update_bw_ddr(u32 mbps) {}
 static inline void m2381_thint_update_bw_llcc(u32 mbps) {}
+static inline void m2381_burst_cap_on_walt_window(u64 window_start, u32 window_ns) {}
 #endif
 
 #endif /* _LINUX_M2381_THERMAL_HINT_H */

@@ -66,6 +66,7 @@ static struct tracepoint *tp_sched_freq_uncap;
 static struct tracepoint *tp_thermal_temp;
 
 /* Per-cluster LMH state (0: c0-2, 1: c3-6, 2: c7) */
+static raw_spinlock_t lmh_lock[NUM_CLUSTERS];
 static bool lmh_active[NUM_CLUSTERS];
 static u64 lmh_enter_ns[NUM_CLUSTERS];
 static unsigned long lmh_last_press[NUM_CLUSTERS];
@@ -84,7 +85,7 @@ static int prev_bcl[3] = { -1, -1, -1 };
 /* Deferred work for sleeping thermal / power_supply / cpufreq_get reads */
 static struct work_struct diag_work;
 static atomic64_t last_periodic_ns;
-static atomic_t pending_lmh_cpu; /* -1: periodic/none, >=0: CPU that entered LMH */
+static atomic_t pending_lmh_mask; /* bitmask of CPUs that entered LMH */
 static atomic_t watch_suspended;
 static struct notifier_block watch_pm_nb;
 
@@ -239,7 +240,11 @@ static void diag_work_fn(struct work_struct *work)
 	if (atomic_read(&watch_suspended))
 		return;
 
-	lmh_cpu = atomic_xchg(&pending_lmh_cpu, -1);
+	{
+		unsigned int lmh_mask = atomic_xchg(&pending_lmh_mask, 0);
+
+		lmh_cpu = lmh_mask ? __fls(lmh_mask) : -1;
+	}
 	if (lmh_cpu < 0 && !READ_ONCE(log_temp))
 		return;
 
@@ -380,7 +385,8 @@ static void schedule_lmh_diag(int cpu)
 {
 	if (!READ_ONCE(log_temp) || atomic_read(&watch_suspended))
 		return;
-	atomic_set(&pending_lmh_cpu, cpu);
+	if (cpu >= 0 && cpu < NUM_CPUS)
+		atomic_or(BIT(cpu), &pending_lmh_mask);
 	schedule_work(&diag_work);
 }
 
@@ -404,9 +410,11 @@ static void maybe_schedule_periodic_diag(void)
 
 static void probe_hw_pressure(void *data, int cpu, unsigned long pressure)
 {
+	enum { LMH_NONE, LMH_ENTER, LMH_STEP, LMH_EXIT } ev = LMH_NONE;
+	unsigned long flags;
 	int cid, sup;
-	u64 now;
-	unsigned int hw_mhz;
+	u64 now, dur_ms = 0;
+	unsigned int hw_mhz, min_hw = 0;
 
 	if (!READ_ONCE(log_lmh) || atomic_read(&watch_suspended))
 		return;
@@ -415,35 +423,46 @@ static void probe_hw_pressure(void *data, int cpu, unsigned long pressure)
 	now = ktime_get_mono_fast_ns();
 	hw_mhz = hw_pressure_to_mhz(cpu, pressure);
 
+	raw_spin_lock_irqsave(&lmh_lock[cid], flags);
 	if (pressure > 0) {
-		if (!READ_ONCE(lmh_active[cid])) {
-			WRITE_ONCE(lmh_active[cid], true);
-			WRITE_ONCE(lmh_enter_ns[cid], now);
-			WRITE_ONCE(lmh_min_mhz[cid], hw_mhz);
-			WRITE_ONCE(lmh_last_press[cid], pressure);
-			printk_deferred(KERN_INFO WATCH_TAG ": [LMH ENTER] c%d hw~%uMHz (press=%lu) req=%u/%u/%uMHz sw_max=%u/%u/%uMHz\n",
-					cpu, hw_mhz, pressure,
-					read_req_mhz(0), read_req_mhz(3), read_req_mhz(7),
-					read_sw_max_mhz(0), read_sw_max_mhz(3), read_sw_max_mhz(7));
-			schedule_lmh_diag(cpu);
-		} else if (pressure != READ_ONCE(lmh_last_press[cid])) {
-			WRITE_ONCE(lmh_last_press[cid], pressure);
-			if (hw_mhz < READ_ONCE(lmh_min_mhz[cid]))
-				WRITE_ONCE(lmh_min_mhz[cid], hw_mhz);
-			if (watch_rl_allow(&rl_lmh_step, 500ULL * NSEC_PER_MSEC, &sup))
-				printk_deferred(KERN_INFO WATCH_TAG ": [LMH STEP]  c%d hw~%uMHz (press=%lu) req=%u/%u/%uMHz (sup=%d)\n",
-						cpu, hw_mhz, pressure,
-						read_req_mhz(0), read_req_mhz(3), read_req_mhz(7), sup);
+		if (!lmh_active[cid]) {
+			lmh_active[cid] = true;
+			lmh_enter_ns[cid] = now;
+			lmh_min_mhz[cid] = hw_mhz;
+			lmh_last_press[cid] = pressure;
+			ev = LMH_ENTER;
+		} else if (pressure != lmh_last_press[cid]) {
+			lmh_last_press[cid] = pressure;
+			if (hw_mhz < lmh_min_mhz[cid])
+				lmh_min_mhz[cid] = hw_mhz;
+			ev = LMH_STEP;
 		}
-	} else if (READ_ONCE(lmh_active[cid])) {
-		u64 enter_ns = READ_ONCE(lmh_enter_ns[cid]);
-		u64 dur_ms = (now > enter_ns) ? (now - enter_ns) / NSEC_PER_MSEC : 0;
+	} else if (lmh_active[cid]) {
+		u64 enter_ns = lmh_enter_ns[cid];
 
-		WRITE_ONCE(lmh_active[cid], false);
-		WRITE_ONCE(lmh_last_press[cid], 0);
+		dur_ms = (now > enter_ns) ? (now - enter_ns) / NSEC_PER_MSEC : 0;
+		min_hw = lmh_min_mhz[cid];
+		lmh_active[cid] = false;
+		lmh_last_press[cid] = 0;
+		ev = LMH_EXIT;
+	}
+	raw_spin_unlock_irqrestore(&lmh_lock[cid], flags);
+
+	if (ev == LMH_ENTER) {
+		printk_deferred(KERN_INFO WATCH_TAG ": [LMH ENTER] c%d hw~%uMHz (press=%lu) req=%u/%u/%uMHz sw_max=%u/%u/%uMHz\n",
+				cpu, hw_mhz, pressure,
+				read_req_mhz(0), read_req_mhz(3), read_req_mhz(7),
+				read_sw_max_mhz(0), read_sw_max_mhz(3), read_sw_max_mhz(7));
+		schedule_lmh_diag(cpu);
+	} else if (ev == LMH_STEP) {
+		if (watch_rl_allow(&rl_lmh_step, 500ULL * NSEC_PER_MSEC, &sup))
+			printk_deferred(KERN_INFO WATCH_TAG ": [LMH STEP]  c%d hw~%uMHz (press=%lu) req=%u/%u/%uMHz (sup=%d)\n",
+					cpu, hw_mhz, pressure,
+					read_req_mhz(0), read_req_mhz(3), read_req_mhz(7), sup);
+	} else if (ev == LMH_EXIT) {
 		printk_deferred(KERN_INFO WATCH_TAG ": [LMH EXIT]  c%d dur=%llums%s min_hw~%uMHz req=%u/%u/%uMHz\n",
 				cpu, dur_ms, (dur_ms < 20) ? "(short_droop)" : "",
-				READ_ONCE(lmh_min_mhz[cid]),
+				min_hw,
 				read_req_mhz(0), read_req_mhz(3), read_req_mhz(7));
 	}
 }
@@ -556,9 +575,15 @@ static int __init m2381_perf_watch_init(void)
 {
 	int ret = 0, hooked = 0;
 
+	{
+		int i;
+
+		for (i = 0; i < NUM_CLUSTERS; i++)
+			raw_spin_lock_init(&lmh_lock[i]);
+	}
 	INIT_WORK(&diag_work, diag_work_fn);
 	atomic64_set(&last_periodic_ns, 0);
-	atomic_set(&pending_lmh_cpu, -1);
+	atomic_set(&pending_lmh_mask, 0);
 	atomic_set(&watch_suspended, 0);
 
 	for_each_kernel_tracepoint(lookup_tracepoints, NULL);

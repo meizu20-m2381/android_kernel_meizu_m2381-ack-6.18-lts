@@ -563,6 +563,9 @@ void thermal_zone_set_trip_temp(struct thermal_zone_device *tz,
 		if (temp > tz->temperature) {
 			if (trip->type == THERMAL_TRIP_PASSIVE && tz->passive > 0)
 				tz->passive--;
+			if (!list_empty(&td->thermal_instances))
+				thermal_governor_trip_crossed(thermal_get_tz_governor(tz),
+							      tz, trip, false);
 			move_to_trips_high(tz, td);
 		} else {
 			move_to_trips_reached(tz, td);
@@ -630,7 +633,8 @@ static void thermal_zone_handle_trips(struct thermal_zone_device *tz,
 	list_for_each_entry(td, &tz->trips_high, list_node) {
 		int trip_low;
 
-		if (!(td->trip.flags & THERMAL_TRIP_FLAG_RW_HYST) ||
+		if (!td->user_hyst || !list_empty(&td->thermal_instances) ||
+		    !(td->trip.flags & THERMAL_TRIP_FLAG_RW_HYST) ||
 		    td->trip.hysteresis <= 0 ||
 		    td->trip.temperature <= THERMAL_TEMP_INVALID)
 			continue;

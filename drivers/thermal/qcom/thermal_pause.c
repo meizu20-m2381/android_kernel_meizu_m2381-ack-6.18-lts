@@ -51,12 +51,29 @@ static unsigned int read_cpu_freq_mhz(unsigned int cpu)
 	return pol ? READ_ONCE(pol->cur) / 1000 : 0;
 }
 
-static int read_tz_mc(const char *name)
-{
-	struct thermal_zone_device *tz = thermal_zone_get_zone_by_name(name);
+enum pause_tz_idx {
+	PTZ_C0, PTZ_C1, PTZ_C2, PTZ_C3, PTZ_C4, PTZ_C5, PTZ_C6,
+	PTZ_C7A, PTZ_C7B, PTZ_C7C, PTZ_BATT, PTZ_MAX
+};
 
-	if (IS_ERR(tz))
-		return THERMAL_TEMP_INVALID;
+static const char *const pause_tz_names[PTZ_MAX] = {
+	[PTZ_C0] = "cpu-0-0", [PTZ_C1] = "cpu-0-1", [PTZ_C2] = "cpu-0-2",
+	[PTZ_C3] = "cpu-1-0", [PTZ_C4] = "cpu-1-2", [PTZ_C5] = "cpu-1-4",
+	[PTZ_C6] = "cpu-1-6", [PTZ_C7A] = "cpu-1-8", [PTZ_C7B] = "cpu-1-9",
+	[PTZ_C7C] = "cpu-1-10", [PTZ_BATT] = "battery",
+};
+static struct thermal_zone_device *pause_tz_cache[PTZ_MAX];
+
+static int read_tz_mc(enum pause_tz_idx idx)
+{
+	struct thermal_zone_device *tz = pause_tz_cache[idx];
+
+	if (!tz) {
+		tz = thermal_zone_get_zone_by_name(pause_tz_names[idx]);
+		if (IS_ERR(tz))
+			return THERMAL_TEMP_INVALID;
+		pause_tz_cache[idx] = tz;
+	}
 	return READ_ONCE(tz->temperature);
 }
 
@@ -71,21 +88,28 @@ static void log_thermal_pause_state(bool pause, const cpumask_t *change,
 	}
 
 	{
-		int t0 = read_tz_mc("cpu-0-0"), t1 = read_tz_mc("cpu-0-1"),
-		    t2 = read_tz_mc("cpu-0-2");
-		int t3 = read_tz_mc("cpu-1-0"), t4 = read_tz_mc("cpu-1-2"),
-		    t5 = read_tz_mc("cpu-1-4"), t6 = read_tz_mc("cpu-1-6");
-		int t7a = read_tz_mc("cpu-1-8"), t7b = read_tz_mc("cpu-1-9"),
-		    t7c = read_tz_mc("cpu-1-10");
+		int t0 = read_tz_mc(PTZ_C0), t1 = read_tz_mc(PTZ_C1),
+		    t2 = read_tz_mc(PTZ_C2);
+		int t3 = read_tz_mc(PTZ_C3), t4 = read_tz_mc(PTZ_C4),
+		    t5 = read_tz_mc(PTZ_C5), t6 = read_tz_mc(PTZ_C6);
+		int t7a = read_tz_mc(PTZ_C7A), t7b = read_tz_mc(PTZ_C7B),
+		    t7c = read_tz_mc(PTZ_C7C);
 		int t7 = max(t7a, max(t7b, t7c));
-		int tb = read_tz_mc("battery");
+		int tb = read_tz_mc(PTZ_BATT);
 
-		pr_info_ratelimited(
-			"thermal_pause: pause cpus=%*pbl freq(MHz)=%u/%u/%u temp(C)=c0:%d c1:%d c2:%d c3:%d c4:%d c5:%d c6:%d c7:%d batt:%d.%d\n",
-			cpumask_pr_args(change), f0, f3, f7,
-			t0 / 1000, t1 / 1000, t2 / 1000, t3 / 1000,
-			t4 / 1000, t5 / 1000, t6 / 1000, t7 / 1000,
-			tb / 1000, abs(tb % 1000) / 100);
+		if (tb == THERMAL_TEMP_INVALID)
+			pr_info_ratelimited(
+				"thermal_pause: pause cpus=%*pbl freq(MHz)=%u/%u/%u temp(C)=c0:%d c1:%d c2:%d c3:%d c4:%d c5:%d c6:%d c7:%d batt:N/A\n",
+				cpumask_pr_args(change), f0, f3, f7,
+				t0 / 1000, t1 / 1000, t2 / 1000, t3 / 1000,
+				t4 / 1000, t5 / 1000, t6 / 1000, t7 / 1000);
+		else
+			pr_info_ratelimited(
+				"thermal_pause: pause cpus=%*pbl freq(MHz)=%u/%u/%u temp(C)=c0:%d c1:%d c2:%d c3:%d c4:%d c5:%d c6:%d c7:%d batt:%d.%d\n",
+				cpumask_pr_args(change), f0, f3, f7,
+				t0 / 1000, t1 / 1000, t2 / 1000, t3 / 1000,
+				t4 / 1000, t5 / 1000, t6 / 1000, t7 / 1000,
+				tb / 1000, abs(tb % 1000) / 100);
 	}
 }
 

@@ -20,8 +20,9 @@
 
 #include <linux/arch_topology.h>
 #include <linux/cpufreq.h>
-#include <linux/hrtimer.h>
 #include <linux/init.h>
+#include <linux/jiffies.h>
+#include <linux/timer.h>
 #include <linux/kernel.h>
 #include <linux/kthread.h>
 #include <linux/ktime.h>
@@ -74,7 +75,7 @@ static const char * const ff_mode_names[] = {
 static bool enable = true;
 static bool ff_enable = true;
 static bool ff_observe_only;
-static bool log_transitions = true;
+static bool log_transitions;
 static bool use_t7 = true;
 
 module_param(ff_enable, bool, 0644);
@@ -87,10 +88,12 @@ module_param(use_t7, bool, 0644);
 MODULE_PARM_DESC(use_t7, "Substrate estimator: 1=trim7 (7 coolest cores avg), 0=virt (8-core avg)");
 
 static unsigned int fast_poll_ms = 4;
-static unsigned int slow_poll_ms = 50;
+static unsigned int slow_poll_ms = 40;
 static unsigned int sub_ema_tau_ms = 300;
 module_param(fast_poll_ms, uint, 0644);
+MODULE_PARM_DESC(fast_poll_ms, "Hot-state tick-aligned poll period in ms (default 4ms = 1 tick at HZ=250)");
 module_param(slow_poll_ms, uint, 0644);
+MODULE_PARM_DESC(slow_poll_ms, "Cold-state WALT-aligned target poll period in ms (default 40ms, adapts to WALT window)");
 module_param(sub_ema_tau_ms, uint, 0644);
 MODULE_PARM_DESC(sub_ema_tau_ms, "Adaptive EMA time constant for substrate temp in ms (0=bypass)");
 
@@ -171,7 +174,12 @@ struct burst_cap_state {
 
 	struct kthread_worker *worker;
 	struct kthread_work poll_work;
-	struct hrtimer poll_timer;
+	struct timer_list fast_timer;
+#ifndef CONFIG_SCHED_WALT
+	struct timer_list cold_timer;
+#endif
+	u64 last_walt_ws;
+	atomic64_t last_walt_kick_ns;
 	struct notifier_block pm_nb;
 
 	/* Per-core outer-loop voting state (indices 3..7) */
@@ -267,24 +275,21 @@ static void sync_scaling_cur_freq(struct cluster_qos *cl,
 				  unsigned int prev_cur_khz)
 {
 	struct cpufreq_policy *pol;
-	unsigned int hw_khz, real_khz, cur_khz, min_khz, disp_khz;
-
-	hw_khz = cpufreq_get(cl->rep_cpu);
-	real_khz = (hw_khz > 0) ? min(hw_khz, target_khz) : target_khz;
+	unsigned int cur_khz, disp_khz;
 
 	pol = cpufreq_cpu_get(cl->rep_cpu);
 	if (!pol)
 		return;
 
-	cur_khz = READ_ONCE(pol->cur);
-	min_khz = READ_ONCE(pol->min);
-
-	if (real_khz > 0 && (real_khz < prev_cur_khz || real_khz < cur_khz)) {
+	down_write(&pol->rwsem);
+	cur_khz = pol->cur;
+	if (target_khz > 0 && target_khz < cur_khz) {
 		disp_khz = cpufreq_cur_freq_clamp_enabled() ?
-			   max(real_khz, min_khz) : real_khz;
+			   max(target_khz, pol->min) : target_khz;
 		if (disp_khz != cur_khz)
 			WRITE_ONCE(pol->cur, disp_khz);
 	}
+	up_write(&pol->rwsem);
 
 	cpufreq_cpu_put(pol);
 }
@@ -830,60 +835,151 @@ static void poll_work_fn(struct kthread_work *work)
 	if (new_apc1 != prev_apc1 || new_lit != prev_lit)
 		log_step_locked(prev_apc1, prev_lit);
 
-	if (zone >= 0 || sub_ema_mc >= zone_sub_mc[0] - 4000 ||
-	    new_apc1 > 0 || new_lit > 0)
-		need_fast = true;
-	bcap.fast_mode = need_fast;
+	{
+		bool was_fast = READ_ONCE(bcap.fast_mode);
+
+		if (zone >= 0 || sub_ema_mc >= zone_sub_mc[0] - 4000 ||
+		    new_apc1 > 0 || new_lit > 0)
+			need_fast = true;
+		WRITE_ONCE(bcap.fast_mode, need_fast);
+#ifdef CONFIG_SCHED_WALT
+		if (!need_fast && (was_fast || !atomic64_read(&bcap.last_walt_kick_ns)))
+			atomic64_set(&bcap.last_walt_kick_ns,
+				     READ_ONCE(bcap.last_walt_ws));
+#endif
+	}
 
 rearm:
 	if (enable && !bcap.suspended) {
-		unsigned int ms = bcap.fast_mode ?
-				  max(fast_poll_ms, 2U) : max(slow_poll_ms, 10U);
-		hrtimer_start(&bcap.poll_timer, ms_to_ktime(ms), HRTIMER_MODE_REL);
+		if (READ_ONCE(bcap.fast_mode)) {
+			unsigned int ms = max(READ_ONCE(fast_poll_ms), 4U);
+			unsigned long delay_jiffies =
+				max_t(unsigned long, msecs_to_jiffies(ms), 1UL);
+
+#ifndef CONFIG_SCHED_WALT
+			timer_delete(&bcap.cold_timer);
+#endif
+			mod_timer(&bcap.fast_timer, jiffies + delay_jiffies);
+		} else {
+			timer_delete(&bcap.fast_timer);
+#ifdef CONFIG_SCHED_WALT
+			/* Cold mode is driven by m2381_burst_cap_on_walt_window(). */
+#else
+			{
+				unsigned int ms = max(READ_ONCE(slow_poll_ms), 8U);
+				unsigned long delay_jiffies =
+					max_t(unsigned long, msecs_to_jiffies(ms), 1UL);
+				mod_timer(&bcap.cold_timer, jiffies + delay_jiffies);
+			}
+#endif
+		}
 	}
 
 out_unlock:
 	mutex_unlock(&bcap.lock);
 }
 
-static enum hrtimer_restart poll_timer_cb(struct hrtimer *timer)
+/*
+ * Called from walt_irq_work() after all rq locks are released on each
+ * whole-SoC WALT window rollover (!is_migration). Drives cold-mode polling
+ * strictly in phase with WALT rollovers with zero standalone timers and
+ * zero idle wakeups, adapting to any WALT window length (8/12/16/20/32ms)
+ * to stay near slow_poll_ms (default 40ms).
+ */
+void m2381_burst_cap_on_walt_window(u64 window_start, u32 window_ns)
 {
-	if (READ_ONCE(enable) && !READ_ONCE(bcap.suspended) && bcap.worker)
-		kthread_queue_work(bcap.worker, &bcap.poll_work);
-	return HRTIMER_NORESTART;
+	struct kthread_worker *worker;
+	u64 target_ns, thresh_ns, prev;
+
+	WRITE_ONCE(bcap.last_walt_ws, window_start);
+
+	if (!READ_ONCE(enable) || READ_ONCE(bcap.suspended) ||
+	    READ_ONCE(bcap.fast_mode))
+		return;
+
+	worker = smp_load_acquire(&bcap.worker);
+	if (unlikely(!worker))
+		return;
+
+	target_ns = (u64)max(READ_ONCE(slow_poll_ms), 8U) * NSEC_PER_MSEC;
+	thresh_ns = (target_ns > (window_ns >> 1)) ?
+		    (target_ns - (window_ns >> 1)) : 0;
+
+	prev = atomic64_read(&bcap.last_walt_kick_ns);
+	if (window_start >= prev && (window_start - prev) < thresh_ns)
+		return;
+
+	if (atomic64_cmpxchg(&bcap.last_walt_kick_ns, prev, window_start) == prev)
+		kthread_queue_work(worker, &bcap.poll_work);
+}
+
+static void poll_timer_cb(struct timer_list *t)
+{
+	struct kthread_worker *worker = smp_load_acquire(&bcap.worker);
+
+	if (READ_ONCE(enable) && !READ_ONCE(bcap.suspended) && worker)
+		kthread_queue_work(worker, &bcap.poll_work);
+}
+
+static void bcap_cancel_timers_sync(void)
+{
+	timer_delete_sync(&bcap.fast_timer);
+#ifndef CONFIG_SCHED_WALT
+	timer_delete_sync(&bcap.cold_timer);
+#endif
+}
+
+static void bcap_kick_cold_locked(void)
+{
+	WRITE_ONCE(bcap.fast_mode, false);
+	timer_delete(&bcap.fast_timer);
+#ifdef CONFIG_SCHED_WALT
+	atomic64_set(&bcap.last_walt_kick_ns, 0);
+#else
+	{
+		unsigned int ms = max(READ_ONCE(slow_poll_ms), 8U);
+		unsigned long delay_jiffies =
+			max_t(unsigned long, msecs_to_jiffies(ms), 1UL);
+		mod_timer(&bcap.cold_timer, jiffies + delay_jiffies);
+	}
+#endif
 }
 
 /* ---------------- Sysfs enable & status ---------------- */
 
 static int param_set_enable(const char *val, const struct kernel_param *kp)
 {
-	bool prev = enable;
+	bool new_val, prev;
 	int ret;
 
-	ret = param_set_bool(val, kp);
+	ret = kstrtobool(val, &new_val);
 	if (ret)
 		return ret;
 
-	if (!bcap.worker)
+	mutex_lock(&bcap.lock);
+	prev = enable;
+	enable = new_val;
+	if (!bcap.worker) {
+		mutex_unlock(&bcap.lock);
 		return 0;
-
-	if (!enable && prev) {
-		mutex_lock(&bcap.lock);
+	}
+	if (!new_val && prev) {
+		WRITE_ONCE(bcap.fast_mode, false);
 		release_all_caps_locked();
 		mutex_unlock(&bcap.lock);
-		hrtimer_cancel(&bcap.poll_timer);
+		bcap_cancel_timers_sync();
 		kthread_flush_work(&bcap.poll_work);
-		hrtimer_cancel(&bcap.poll_timer);
+		bcap_cancel_timers_sync();
 		pr_info("disabled; all caps released\n");
-	} else if (enable && !prev) {
-		mutex_lock(&bcap.lock);
+	} else if (new_val && !prev) {
 		bcap.sub_ema_inited = false;
 		bcap.ema_inited = false;
 		if (!bcap.suspended)
-			hrtimer_start(&bcap.poll_timer, ms_to_ktime(fast_poll_ms),
-				      HRTIMER_MODE_REL);
+			kthread_queue_work(bcap.worker, &bcap.poll_work);
 		mutex_unlock(&bcap.lock);
 		pr_info("enabled\n");
+	} else {
+		mutex_unlock(&bcap.lock);
 	}
 
 	return 0;
@@ -943,11 +1039,12 @@ static int bcap_pm_notify(struct notifier_block *nb,
 	case PM_SUSPEND_PREPARE:
 		mutex_lock(&bcap.lock);
 		WRITE_ONCE(bcap.suspended, true);
+		WRITE_ONCE(bcap.fast_mode, false);
 		release_all_caps_locked();
 		mutex_unlock(&bcap.lock);
-		hrtimer_cancel(&bcap.poll_timer);
+		bcap_cancel_timers_sync();
 		kthread_flush_work(&bcap.poll_work);
-		hrtimer_cancel(&bcap.poll_timer);
+		bcap_cancel_timers_sync();
 		break;
 	case PM_POST_SUSPEND:
 		mutex_lock(&bcap.lock);
@@ -955,8 +1052,7 @@ static int bcap_pm_notify(struct notifier_block *nb,
 		bcap.sub_ema_inited = false;
 		bcap.ema_inited = false;
 		if (enable)
-			hrtimer_start(&bcap.poll_timer, ms_to_ktime(slow_poll_ms),
-				      HRTIMER_MODE_REL);
+			bcap_kick_cold_locked();
 		mutex_unlock(&bcap.lock);
 		break;
 	default:
@@ -974,26 +1070,35 @@ static int __init m2381_burst_cap_init(void)
 	bcap.last_zone = -1;
 	bcap.mode = FF_MODE_NORM;
 
-	bcap.worker = kthread_create_worker(0, "m2381_bcap");
-	if (IS_ERR(bcap.worker)) {
-		int err = PTR_ERR(bcap.worker);
+	{
+		struct kthread_worker *worker =
+			kthread_create_worker(0, "m2381_bcap");
 
-		bcap.worker = NULL;
-		pr_err("failed to create kthread_worker: %d\n", err);
-		return err;
+		if (IS_ERR(worker)) {
+			int err = PTR_ERR(worker);
+
+			pr_err("failed to create kthread_worker: %d\n", err);
+			return err;
+		}
+		set_user_nice(worker->task, -10);
+		kthread_init_work(&bcap.poll_work, poll_work_fn);
+
+		timer_setup(&bcap.fast_timer, poll_timer_cb, 0);
+#ifndef CONFIG_SCHED_WALT
+		timer_setup(&bcap.cold_timer, poll_timer_cb, TIMER_DEFERRABLE);
+#endif
+
+		bcap.pm_nb.notifier_call = bcap_pm_notify;
+		register_pm_notifier(&bcap.pm_nb);
+
+		atomic64_set(&bcap.last_walt_kick_ns, 0);
+		smp_store_release(&bcap.worker, worker);
+		if (enable) {
+			mutex_lock(&bcap.lock);
+			bcap_kick_cold_locked();
+			mutex_unlock(&bcap.lock);
+		}
 	}
-	set_user_nice(bcap.worker->task, -10);
-	kthread_init_work(&bcap.poll_work, poll_work_fn);
-
-	hrtimer_setup(&bcap.poll_timer, poll_timer_cb, CLOCK_MONOTONIC,
-		      HRTIMER_MODE_REL);
-
-	bcap.pm_nb.notifier_call = bcap_pm_notify;
-	register_pm_notifier(&bcap.pm_nb);
-
-	if (enable)
-		hrtimer_start(&bcap.poll_timer, ms_to_ktime(slow_poll_ms),
-			      HRTIMER_MODE_REL);
 
 	pr_info("registered (built-in dual-channel thermal cap, ff=%d)\n", ff_enable);
 	return 0;

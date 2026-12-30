@@ -34,6 +34,7 @@ struct thermal_trip_desc {
 	struct list_head list_node;
 	struct list_head thermal_instances;
 	int threshold;
+	bool user_hyst;
 };
 
 /**

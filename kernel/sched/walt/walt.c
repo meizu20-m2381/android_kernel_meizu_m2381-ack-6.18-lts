@@ -5223,6 +5223,7 @@ static void walt_irq_work(struct irq_work *irq_work)
 			if (sbt_boost_ns + SBT_BOOST_THRESH_NS < wrq->window_start)
 				sbt_boost_ns = 0;
 		}
+		m2381_burst_cap_on_walt_window(wrq->window_start, sched_ravg_window);
 	}
 #ifdef TRACEHOOK_INST_CNT
 	per_cpu(walt_irq_work_inst, track_cpu) += read_instruction_cnt() -
