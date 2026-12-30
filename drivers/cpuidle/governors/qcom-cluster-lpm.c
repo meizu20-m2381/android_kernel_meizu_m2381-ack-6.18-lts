@@ -21,9 +21,7 @@
 #include <linux/tick.h>
 #include <linux/time64.h>
 
-#if defined(_TRACE_HOOK_PM_DOMAIN_H)
 #include <trace/hooks/pm_domain.h>
-#endif
 
 #define CREATE_TRACE_POINTS
 #include "trace-cluster-lpm.h"
@@ -161,6 +159,8 @@ static void cluster_predict(struct lpm_cluster *cluster_gov)
 	 */
 	for (j = 0; j < genpd->state_count; j++) {
 		u32 count = 0;
+
+		avg_residency = 0;
 
 		for (i = 0; i < MAXSAMPLES; i++) {
 
@@ -534,7 +534,6 @@ static void update_cluster_select(struct lpm_cpu *cpu_gov)
 	}
 }
 
-#if defined(_TRACE_HOOK_PM_DOMAIN_H)
 static void android_vh_allow_domain_state(void *unused,
 					  struct generic_pm_domain *genpd,
 					  uint32_t idx, bool *allow)
@@ -546,20 +545,15 @@ static void android_vh_allow_domain_state(void *unused,
 
 	*allow = cluster_gov->state_allowed[idx];
 }
-#endif
 
 static void cluster_gov_disable(void)
 {
-#if defined(_TRACE_HOOK_PM_DOMAIN_H)
 	unregister_trace_android_vh_allow_domain_state(android_vh_allow_domain_state, NULL);
-#endif
 }
 
 static void cluster_gov_enable(void)
 {
-#if defined(_TRACE_HOOK_PM_DOMAIN_H)
 	register_trace_android_vh_allow_domain_state(android_vh_allow_domain_state, NULL);
-#endif
 }
 
 struct cluster_governor gov_ops = {

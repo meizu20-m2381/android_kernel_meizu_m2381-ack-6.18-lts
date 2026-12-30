@@ -397,7 +397,7 @@ skip_resi_pattern:
 		if (pred_count >= premature_cnt) {
 			do_div(pred_avg_residency, pred_count);
 			cpu_gov->predicted = pred_avg_residency * cpu_gov->timer_factor;
-			if (cpu_gov->predicted > MIN_RESI_TIMES * min_residency_fact
+			if (cpu_gov->predicted > MIN_RESI_TIMES * min_residency
 			    && cpu_gov->timer_factor > 1) {
 				cpu_gov->timer_factor--;
 				cpu_gov->predicted = pred_avg_residency * cpu_gov->timer_factor;
@@ -587,7 +587,7 @@ static void ipi_raise(void *ignore, const struct cpumask *mask, const char *unus
 	for_each_cpu(cpu, mask) {
 		cpu_gov = &(per_cpu(lpm_cpu_data, cpu));
 		if (!cpu_gov->enable)
-			return;
+			continue;
 
 		if (spin_trylock_irqsave(&cpu_gov->lock, flags)) {
 			cpu_gov->ipi_pending = true;
