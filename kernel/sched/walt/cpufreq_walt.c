@@ -228,14 +228,16 @@ static inline unsigned int get_adaptive_high_freq(struct waltgov_policy *wg_poli
 }
 
 static unsigned int get_smart_freq_limit(unsigned int freq, struct waltgov_policy *wg_policy,
-		struct waltgov_cpu *wg_driv_cpu)
+		struct waltgov_cpu *wg_driv_cpu, u64 time)
 {
 	unsigned int smart_freq = FREQ_QOS_MAX_DEFAULT_VALUE;
 	unsigned int smart_reason = 0;
 	struct walt_sched_cluster *cluster = cpu_cluster(wg_policy->policy->cpu);
 
-	if (cluster_in_smart_lrpb(cluster))
+	if (cluster_in_smart_lrpb(cluster)) {
+		wg_policy->sf_grace_start_ns = 0;
 		goto out;
+	}
 
 	/*
 	 * if ipc is enabled, then we update freq with respect to ipc and legacy both;
@@ -260,8 +262,33 @@ static unsigned int get_smart_freq_limit(unsigned int freq, struct waltgov_polic
 	}
 
 	if (freq > smart_freq) {
+		unsigned int grace_ms = READ_ONCE(sysctl_sched_smart_freq_grace_ms);
+
+		if (grace_ms && (smart_reason & CPUFREQ_REASON_IPC_SMART_FREQ_BIT)) {
+			u64 grace_ns = (u64)grace_ms * NSEC_PER_MSEC;
+			u64 quiet_ns = (u64)READ_ONCE(sysctl_sched_smart_freq_grace_quiet_ms) *
+				       NSEC_PER_MSEC;
+
+			if (wg_policy->sf_grace_start_ns) {
+				if (time >= wg_policy->sf_grace_start_ns &&
+				    (time - wg_policy->sf_grace_start_ns) < grace_ns)
+					goto out;
+				wg_policy->sf_grace_start_ns = 0;
+			} else if (!wg_policy->sf_last_clamp_ns ||
+				   (time >= wg_policy->sf_last_clamp_ns &&
+				    (time - wg_policy->sf_last_clamp_ns) >= quiet_ns)) {
+				wg_policy->sf_grace_start_ns = time;
+				goto out;
+			}
+		} else {
+			wg_policy->sf_grace_start_ns = 0;
+		}
+
 		freq = smart_freq;
 		wg_driv_cpu->reasons |= smart_reason;
+		wg_policy->sf_last_clamp_ns = time;
+	} else {
+		wg_policy->sf_grace_start_ns = 0;
 	}
 
 out:
@@ -402,7 +429,7 @@ static unsigned int get_next_freq(struct waltgov_policy *wg_policy,
 		}
 	}
 
-	freq = get_smart_freq_limit(freq, wg_policy, wg_driv_cpu);
+	freq = get_smart_freq_limit(freq, wg_policy, wg_driv_cpu, time);
 
 	if (freq > freq_cap[HIGH_PERF_CAP][cluster->id]) {
 		freq = freq_cap[HIGH_PERF_CAP][cluster->id];

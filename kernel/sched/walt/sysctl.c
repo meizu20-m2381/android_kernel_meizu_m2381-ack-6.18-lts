@@ -112,6 +112,8 @@ unsigned int sysctl_em_inflate_thres;
 unsigned int sysctl_sched_coupled_eas = 1;
 unsigned int sysctl_sched_sf_cap_busy_enter_pct[MAX_CLUSTERS] = { [0 ... MAX_CLUSTERS - 1] = 40 };
 unsigned int sysctl_sched_sf_cap_busy_exit_pct[MAX_CLUSTERS] = { [0 ... MAX_CLUSTERS - 1] = 30 };
+unsigned int sysctl_sched_smart_freq_grace_ms = 20;
+unsigned int sysctl_sched_smart_freq_grace_quiet_ms = 100;
 unsigned int sysctl_sched_freq_cap_floor_little = 1;
 unsigned int sysctl_sched_freq_cap_boost_pct = 0;
 unsigned int sysctl_sched_freq_cap_boost_stop_pct = 60;
@@ -2336,6 +2338,24 @@ static struct ctl_table walt_table[] = {
 		.proc_handler	= sched_sf_cap_busy_handler,
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= &one_hundred,
+	},
+	{
+		.procname	= "sched_smart_freq_grace_ms",
+		.data		= &sysctl_sched_smart_freq_grace_ms,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_douintvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= &one_thousand,
+	},
+	{
+		.procname	= "sched_smart_freq_grace_quiet_ms",
+		.data		= &sysctl_sched_smart_freq_grace_quiet_ms,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_douintvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= &one_hundred_thousand,
 	},
 	{
 		.procname	= "sched_freq_cap_floor_little",

@@ -351,6 +351,8 @@ struct waltgov_policy {
 	unsigned int		cached_raw_freq;
 	unsigned int		driving_cpu;
 	unsigned int		ipc_smart_freq;
+	u64			sf_grace_start_ns;
+	u64			sf_last_clamp_ns;
 
 	/* The next fields are only needed if fast switch cannot be used: */
 	struct	irq_work	irq_work;
@@ -1712,6 +1714,8 @@ extern unsigned int walt_cpu_wall_busy_pct_lockless(int cpu);
 extern bool walt_cpu_wall_busy_exceeds_pct_lockless(int cpu, unsigned int thresh_pct);
 extern unsigned int sysctl_sched_sf_cap_busy_enter_pct[MAX_CLUSTERS];
 extern unsigned int sysctl_sched_sf_cap_busy_exit_pct[MAX_CLUSTERS];
+extern unsigned int sysctl_sched_smart_freq_grace_ms;
+extern unsigned int sysctl_sched_smart_freq_grace_quiet_ms;
 extern unsigned int sysctl_sched_freq_cap_floor_little;
 extern unsigned int sysctl_sched_freq_cap_boost_pct;
 extern unsigned int sysctl_sched_freq_cap_boost_stop_pct;
