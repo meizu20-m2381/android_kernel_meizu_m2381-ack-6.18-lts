@@ -732,6 +732,33 @@ static void poll_work_fn(struct kthread_work *work)
 		goto rearm;
 	}
 
+	now_ns = ktime_get_mono_fast_ns();
+	sample_feedforward_locked(now_ns);
+
+	/*
+	 * Cold idle single-sensor scout fast path: feedforward still runs every
+	 * tick so sudden load bursts immediately fall through to full 10-zone
+	 * sampling. When truly cold, uncapped, and idle (FF_MODE_NORM, <=1 active
+	 * mid/big core), reading one representative Prime TSENS avoids 9 extra
+	 * mutex + MMIO thermal_zone_get_temp() calls per cold poll.
+	 */
+	if (!READ_ONCE(bcap.fast_mode) && bcap.last_zone < 0 &&
+	    bcap.level_apc1 == 0 && bcap.level_little == 0 &&
+	    bcap.sub_ema_inited && bcap.sub_ema_mc < zone_sub_mc[0] - 10000 &&
+	    bcap.mode == FF_MODE_NORM && bcap.last_active_cnt <= 1) {
+		int scout_mc;
+		int scout_lim = min(zone_sub_mc[0], lit_l2_on_mc) - 10000;
+
+		if (!thermal_zone_get_temp(bcap.tz_c7[0], &scout_mc) &&
+		    valid_temp_mc(scout_mc) && scout_mc < scout_lim) {
+			sub_ema_mc = update_sub_ema_locked(scout_mc, now_ns);
+			if (sub_ema_mc < scout_lim) {
+				bcap.last_core_mc[7] = scout_mc;
+				goto rearm;
+			}
+		}
+	}
+
 	if (!sample_temperatures_locked(core_mc, &trim7_mc, &raw_sub_mc)) {
 		bcap.sensor_err_cnt++;
 		bcap.sub_ema_inited = false;
@@ -740,9 +767,7 @@ static void poll_work_fn(struct kthread_work *work)
 		goto rearm;
 	}
 
-	now_ns = ktime_get_mono_fast_ns();
 	sub_ema_mc = update_sub_ema_locked(raw_sub_mc, now_ns);
-	sample_feedforward_locked(now_ns);
 
 	zone = select_zone(bcap.last_zone, sub_ema_mc, &zcfg);
 	bcap.last_zone = zone;
