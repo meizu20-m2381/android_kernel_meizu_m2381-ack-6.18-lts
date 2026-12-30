@@ -302,6 +302,9 @@ static ssize_t store_max_low_power_cluster_freqs(struct kobject *kobj,
 			size_t count)
 {
 	struct hwmon_node *node = to_hwmon_node(kobj);
+	u32 freqs[MAX_LOW_POWER_CLUSTERS] = { 0 };
+	bool enabled = true;
+	unsigned long flags;
 	int ret, numvals;
 	unsigned int i = 0, val;
 	char **strlist;
@@ -309,23 +312,28 @@ static ssize_t store_max_low_power_cluster_freqs(struct kobject *kobj,
 	strlist = argv_split(GFP_KERNEL, buf, &numvals);
 	if (!strlist)
 		return -ENOMEM;
-	if (numvals != cpumask_weight(&node->hw->low_power_cluster_cpus)) {
+	if (numvals != cpumask_weight(&node->hw->low_power_cluster_cpus) ||
+	    numvals > MAX_LOW_POWER_CLUSTERS) {
 		dev_err(node->hw->dev, "invalid num of low power cpufreqs\n");
 		ret = -EINVAL;
 		goto out;
 	}
-	node->low_power_io_percent_enabled = true;
 	for (i = 0; i < numvals; i++) {
 		ret = kstrtouint(strlist[i], 10, &val);
 		if (ret < 0)
 			goto out;
-		node->max_low_power_cluster_freqs[i] = val;
+		freqs[i] = val;
 		/* if any value is 0, disable the feature */
-		if (!val) {
-			node->low_power_io_percent_enabled = false;
-			break;
-		}
+		if (!val)
+			enabled = false;
 	}
+	spin_lock_irqsave(&list_lock, flags);
+	memcpy(node->max_low_power_cluster_freqs, freqs,
+	       numvals * sizeof(freqs[0]));
+	node->low_power_io_percent_enabled = enabled;
+	if (!enabled)
+		node->use_low_power_io_percent = false;
+	spin_unlock_irqrestore(&list_lock, flags);
 	ret = count;
 
 out:
@@ -839,7 +847,7 @@ static unsigned long get_bw_and_set_irq(struct hwmon_node *node,
 
 	node->prev_ab = new_bw;
 	freq_mbps->ib = (new_bw * 100) / io_percent;
-	if (node->ab_scale < 100)
+	if (node->ab_scale != 100)
 		new_bw = mult_frac(new_bw, node->ab_scale, 100);
 	freq_mbps->ab = roundup(new_bw, node->bw_step);
 	trace_bw_hwmon_update(dev_name(node->hw->dev),
@@ -908,6 +916,8 @@ static bool bwmon_update_cur_freq(struct hwmon_node *node)
 	u32 prev_ib = node->cur_freqs[0].ib;
 	u32 pre_min_ib, pre_boost_ib;
 	bool trace_en = trace_bw_hwmon_freq_change_enabled();
+	bool sched_boost = READ_ONCE(node->cur_sched_boost);
+	bool boost_changed = (sched_boost != node->prev_sched_boost);
 	bool ret = false;
 
 	get_bw_and_set_irq(node, &new_freq, trace_en ? &info : NULL);
@@ -924,13 +934,13 @@ static bool bwmon_update_cur_freq(struct hwmon_node *node)
 		new_freq.ib = min(new_freq.ib, node->max_freq);
 	pre_boost_ib = new_freq.ib;
 	/* sched_boost_freq is intentionally not limited by max_freq */
-	if (node->cur_sched_boost)
+	if (sched_boost)
 		new_freq.ib = max(new_freq.ib, node->sched_boost_freq);
 	primary_ib_mbps = KHZ_TO_MBPS(new_freq.ib, hw->dcvs_width);
 
 	if (new_freq.ib != node->cur_freqs[0].ib ||
 			new_freq.ab != node->cur_freqs[0].ab ||
-			(hw->second_vote_supported && node->cur_sched_boost)) {
+			(hw->second_vote_supported && (sched_boost || boost_changed))) {
 		node->cur_freqs[0].ib = new_freq.ib;
 		node->cur_freqs[0].ab = new_freq.ab;
 		if (hw->second_vote_supported) {
@@ -942,7 +952,7 @@ static bool bwmon_update_cur_freq(struct hwmon_node *node)
 							hw->second_dcvs_width);
 			else
 				node->cur_freqs[1].ib = 0;
-			if (!node->cur_sched_boost)
+			if (!sched_boost)
 				node->cur_freqs[1].ib = min(node->cur_freqs[1].ib,
 							hw->second_vote_limit);
 			if (hw->second_dcvs_width)
@@ -955,11 +965,12 @@ static bool bwmon_update_cur_freq(struct hwmon_node *node)
 		}
 		ret = true;
 	}
+	node->prev_sched_boost = sched_boost;
 
 	if (trace_en && new_freq.ib != prev_ib) {
 		const char *reason;
 
-		if (node->cur_sched_boost && pre_boost_ib < node->sched_boost_freq)
+		if (sched_boost && pre_boost_ib < node->sched_boost_freq)
 			reason = "sched_boost";
 		else if (pre_min_ib < node->min_freq)
 			reason = "min_floor";
@@ -983,7 +994,7 @@ static bool bwmon_update_cur_freq(struct hwmon_node *node)
 			.ab_mbps = primary_ab_mbps,
 			.ib_mbps = primary_ib_mbps,
 			.io_pct = info.io_percent,
-			.sched_boost = node->cur_sched_boost,
+			.sched_boost = sched_boost,
 			.hyst_en = info.hyst_en,
 			.c0_khz = bwmon_read_cluster_khz(0, 2),
 			.c3_khz = bwmon_read_cluster_khz(3, 6),
@@ -1038,7 +1049,6 @@ static void bwmon_jiffies_update_cb(void *unused, void *extra)
 	unsigned long flags;
 	ktime_t now;
 	s64 delta_ns;
-	bool sched_update = false, low_power_update = false;
 	int new_boost_state = -1;
 
 	if (list_empty_careful(&hwmon_list))
@@ -1047,6 +1057,8 @@ static void bwmon_jiffies_update_cb(void *unused, void *extra)
 	now = ktime_get();
 	spin_lock_irqsave(&list_lock, flags);
 	list_for_each_entry(node, &hwmon_list, list) {
+		bool sched_update = false, low_power_update = false;
+
 		hw = node->hw;
 		if (!hw->is_active)
 			continue;
@@ -1054,9 +1066,10 @@ static void bwmon_jiffies_update_cb(void *unused, void *extra)
 			if (new_boost_state == -1)
 				new_boost_state = should_boost_bus_dcvs();
 			sched_update = (new_boost_state != node->cur_sched_boost);
-			node->cur_sched_boost = new_boost_state;
+			WRITE_ONCE(node->cur_sched_boost, new_boost_state);
 		} else {
-			node->cur_sched_boost = false;
+			sched_update = node->cur_sched_boost;
+			WRITE_ONCE(node->cur_sched_boost, false);
 		}
 		if (node->low_power_io_percent_enabled)
 			low_power_update = should_trigger_low_power_update(node);

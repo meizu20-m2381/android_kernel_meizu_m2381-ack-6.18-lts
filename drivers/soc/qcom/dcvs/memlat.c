@@ -908,7 +908,7 @@ static ssize_t store_cpucp_sample_ms(struct kobject *kobj,
 
 	for (i = 0; i < MAX_MEMLAT_GRPS; i++) {
 		grp = memlat_data->groups[i];
-		if (grp->cpucp_enabled)
+		if (grp && grp->cpucp_enabled)
 			break;
 	}
 	if (i == MAX_MEMLAT_GRPS)
@@ -950,7 +950,7 @@ static ssize_t store_cpucp_log_level(struct kobject *kobj,
 
 	for (i = 0; i < MAX_MEMLAT_GRPS; i++) {
 		grp = memlat_data->groups[i];
-		if (grp->cpucp_enabled)
+		if (grp && grp->cpucp_enabled)
 			break;
 	}
 	if (i == MAX_MEMLAT_GRPS)
@@ -1477,11 +1477,11 @@ static void calculate_sampling_stats(void)
 		/* use update_us and now to synchronize idle cpus */
 		if (stats->idle_sample) {
 			delta_us = update_us;
-			stats->last_sample_ts = now;
+			WRITE_ONCE(stats->last_sample_ts, now);
 		} else {
 			delta_us = ktime_us_delta(stats->sample_ts,
 							stats->last_sample_ts);
-			stats->last_sample_ts = stats->sample_ts;
+			WRITE_ONCE(stats->last_sample_ts, stats->sample_ts);
 		}
 		for (i = 0; i < NUM_COMMON_EVS; i++) {
 			if (!memlat_data->common_ev_ids[i])
@@ -2274,10 +2274,10 @@ static void memlat_jiffies_update_cb(void *unused, void *extra)
 	now = ktime_get();
 	delta_ns = now - memlat_data->last_jiffy_ts + HALF_TICK_NS;
 
-	if (delta_ns > ms_to_ktime(memlat_data->sample_ms)) {
-		if (!hrtimer_active(&memlat_data->timer))
-			hrtimer_start(&memlat_data->timer, MEMLAT_UPDATE_DELAY,
-						HRTIMER_MODE_REL_PINNED);
+	if (delta_ns > ms_to_ktime(memlat_data->sample_ms) &&
+	    !hrtimer_active(&memlat_data->timer)) {
+		hrtimer_start(&memlat_data->timer, MEMLAT_UPDATE_DELAY,
+			      HRTIMER_MODE_REL_PINNED);
 		memlat_data->last_jiffy_ts = now;
 	}
 }
@@ -3059,7 +3059,7 @@ static int memlat_mon_probe(struct platform_device *pdev)
 				ret = memlat_sampling_init();
 				if (ret < 0) {
 					mutex_unlock(&memlat_lock);
-					return ret;
+					goto unlock_out;
 				}
 				memlat_data->sampling_enabled = true;
 			}

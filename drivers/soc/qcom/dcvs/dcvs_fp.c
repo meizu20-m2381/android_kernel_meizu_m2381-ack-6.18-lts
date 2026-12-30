@@ -207,10 +207,22 @@ static int qcom_dcvs_fp_probe(struct platform_device *pdev)
 		fp_data->fp_cnt++;
 	}
 
-	for (i = 0; i < fp_data->fp_cnt; i++) {
-		fp_data->tcs_cmds[i].addr = fp_data->bcms[i].addr;
-		fp_data->tcs_cmds[i].data = BCM_TCS_CMD(1, 1, 0, 0);
-		fp_data->tcs_cmds[i].wait = 0;
+	if (!fp_data->fp_cnt) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	{
+		int idx = 0;
+
+		for (i = 0; i < NUM_FP_CMDS; i++) {
+			if (!fp_data->bcms[i].addr)
+				continue;
+			fp_data->tcs_cmds[idx].addr = fp_data->bcms[i].addr;
+			fp_data->tcs_cmds[idx].data = BCM_TCS_CMD(1, 1, 0, 0);
+			fp_data->tcs_cmds[idx].wait = 0;
+			idx++;
+		}
 	}
 
 	ret = rpmh_init_fast_path(dev, fp_data->tcs_cmds, fp_data->fp_cnt);
@@ -227,7 +239,7 @@ static int qcom_dcvs_fp_probe(struct platform_device *pdev)
 	for (i = 0; i < fp_data->fp_cnt; i++)
 		fp_data->tcs_cmds[i].data = BCM_TCS_CMD(1, 1, 0, 1);
 	ret = rpmh_write_async(dev, RPMH_WAKE_ONLY_STATE, fp_data->tcs_cmds,
-								NUM_FP_CMDS);
+								fp_data->fp_cnt);
 	if (ret < 0) {
 		dev_err(dev, "Error initing dcvs_fp wake vote: %d\n", ret);
 		goto out;
