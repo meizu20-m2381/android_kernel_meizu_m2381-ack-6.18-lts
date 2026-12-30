@@ -77,11 +77,11 @@ static void ksu_throne_worker_init(void)
 
     if (min_cap < max_cap) {
         for_each_online_cpu (cpu) {
-            if (arch_scale_cpu_capacity(cpu) == min_cap)
+            if (arch_scale_cpu_capacity(cpu) < max_cap)
                 cpumask_set_cpu(cpu, &little_mask);
         }
     } else {
-        for (cpu = 0; cpu <= 2; cpu++) {
+        for (cpu = 0; cpu <= 6; cpu++) {
             if (cpu_online(cpu))
                 cpumask_set_cpu(cpu, &little_mask);
         }
