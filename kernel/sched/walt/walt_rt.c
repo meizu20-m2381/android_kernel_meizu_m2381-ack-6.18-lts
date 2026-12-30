@@ -123,7 +123,7 @@ static void walt_rt_energy_aware_wake_cpu(struct task_struct *task, struct cpuma
 		end_index = 1;
 
 	bool rt_prefer_a710 = READ_ONCE(sysctl_sched_mid_prefer_util) &&
-		(walt_mid_core_pref(task, task_util(task)) <= 0);
+		!walt_mid_is_heavy_task(task, task_util(task));
 
 	for (cluster = 0; cluster < num_sched_clusters; cluster++) {
 		bool prev_idle_ok = false;

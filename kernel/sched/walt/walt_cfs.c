@@ -1018,7 +1018,7 @@ static inline unsigned long walt_pd_freq_floor_util(int cpu)
 static void walt_coupled_eas_init(struct walt_coupled_eas_ctx *ctx,
 				  struct task_struct *p,
 				  struct perf_domain *pd_head,
-				  cpumask_t *candidates)
+				  cpumask_t *candidates, u64 *prs)
 {
 	struct perf_domain *pd;
 	unsigned int i, j;
@@ -1075,8 +1075,17 @@ static void walt_coupled_eas_init(struct walt_coupled_eas_ctx *ctx,
 		}
 	}
 
-	for (i = 0; i < ctx->nr_pds; i++)
+	for (i = 0; i < ctx->nr_pds; i++) {
+		struct cpumask *pd_mask = perf_domain_span(ctx->pds[i]);
+		int cpu;
+
 		ctx->floor_util[i] = walt_pd_freq_floor_util(ctx->first_cpu[i]);
+		for_each_cpu_and(cpu, pd_mask, cpu_online_mask) {
+			struct walt_rq *wrq = &per_cpu(walt_rq, cpu);
+
+			prs[cpu] = wrq->prev_runnable_sum + wrq->grp_time.prev_runnable_sum;
+		}
+	}
 }
 
 static inline long
@@ -1084,6 +1093,7 @@ walt_compute_energy_coupled(struct task_struct *p, int dst_cpu,
 			    const struct walt_coupled_eas_ctx *ctx, u64 *prs,
 			    struct compute_energy_output *output)
 {
+	unsigned long pd_base_util[MAX_CLUSTERS];
 	unsigned long pd_max_util[MAX_CLUSTERS];
 	unsigned long pd_sum_util[MAX_CLUSTERS];
 	unsigned int i;
@@ -1110,10 +1120,11 @@ walt_compute_energy_coupled(struct task_struct *p, int dst_cpu,
 			unsigned long eff_util = max(scale_time_to_util(max_util),
 						     ctx->floor_util[i]);
 
-			pd_max_util[i] = (eff_util >= 1024) ? 1023 : eff_util;
+			pd_base_util[i] = (eff_util >= 1024) ? 1023 : eff_util;
 		} else {
-			pd_max_util[i] = 0;
+			pd_base_util[i] = 0;
 		}
+		pd_max_util[i] = pd_base_util[i];
 	}
 
 	/* Pass 2: propagate predicted shared-rail voltage floor to coupled peer. */
@@ -1127,7 +1138,7 @@ walt_compute_energy_coupled(struct task_struct *p, int dst_cpu,
 			continue;
 
 		cluster = cpu_cluster(ctx->first_cpu[i]);
-		pred_freq = ((u64)cluster->max_possible_freq * pd_max_util[i]) >> 10;
+		pred_freq = ((u64)cluster->max_possible_freq * pd_base_util[i]) >> 10;
 		pred_freq += pred_freq >> 2;
 
 		peer_min_freq = cpufreq_cpu_predict_peer_freq(ctx->first_cpu[i],
@@ -1267,7 +1278,6 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 	struct walt_task_struct *wts;
 	int pipeline_cpu;
 	bool force_energy_eval = false;
-	bool orig_sync = !!sync;
 
 	if (walt_is_many_wakeup(sibling_count_hint) && prev_cpu != cpu &&
 			cpumask_test_cpu(prev_cpu, p->cpus_ptr))
@@ -1361,10 +1371,11 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 			wts_curr->sync_wake_ts = now;
 			wts_curr->sync_wake_pid = p->pid;
 
-			if (wts_curr->sync_handoff_score >= 6 &&
+			if (!need_idle &&
+			    wts_curr->sync_handoff_score >= 6 &&
 			    wts_curr->sync_partner_pid == p->pid &&
 			    cpu_rq(cpu)->nr_running <= 1 &&
-			    !cpu_halted(cpu) &&
+			    !cpu_halted(cpu) && !is_reserved(cpu) &&
 			    cpu_cluster(cpu)->sibling_cluster == -1) {
 				bool cpu_ok = bias_to_this_cpu(p, cpu, start_cpu);
 
@@ -1373,20 +1384,22 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 				    cpu_active(cpu) &&
 				    cpu_cluster(cpu)->id > 0 &&
 				    cpumask_test_cpu(start_cpu, &cpu_array[0][num_sched_clusters - 1]) &&
-				    per_cpu(walt_rq, start_cpu).num_mvp_tasks > 0)
+				    ((task_boost < TASK_BOOST_ON_MAX &&
+				      READ_ONCE(per_cpu(walt_rq, start_cpu).num_mvp_tasks) > 0) ||
+				     READ_ONCE(per_cpu(walt_rq, start_cpu).num_on_max_tasks) > 0))
 					cpu_ok = true;
 
 				/* Do not pull A715-preferring heavy tasks down onto A710 */
 				if (cpu_ok && cpu_cluster(cpu)->id == 1 &&
 				    is_mid_a710_cpu(cpu) &&
-				    walt_mid_core_pref(p, task_util(p)) > 0)
+				    walt_mid_is_heavy_task(p, task_util(p)))
 					cpu_ok = false;
 
 				/*
 				 * For non-WF_SYNC or heavy parallel tasks, only handoff
 				 * when the target cluster has no other idle CPU available.
 				 */
-				if (cpu_ok && !(orig_sync && wts->demand_scaled < 200)) {
+				if (cpu_ok && !(sync && wts->demand_scaled < 200)) {
 					int c;
 
 					for_each_cpu(c, &cpu_cluster(cpu)->cpus) {
@@ -1484,7 +1497,7 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 
 	if (cpumask_test_cpu(prev_cpu, p->cpus_ptr) && !__cpu_overutilized(prev_cpu, delta)) {
 		if (READ_ONCE(sysctl_sched_coupled_eas)) {
-			walt_coupled_eas_init(&coupled_ctx, p, pd, candidates);
+			walt_coupled_eas_init(&coupled_ctx, p, pd, candidates, fbt_env.prs);
 			coupled_ctx_ptr = &coupled_ctx;
 		}
 		if (trace_sched_compute_energy_enabled()) {
@@ -1505,7 +1518,7 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 			goto unlock;
 		}
 		if (READ_ONCE(sysctl_sched_coupled_eas)) {
-			walt_coupled_eas_init(&coupled_ctx, p, pd, candidates);
+			walt_coupled_eas_init(&coupled_ctx, p, pd, candidates, fbt_env.prs);
 			coupled_ctx_ptr = &coupled_ctx;
 		}
 	}
@@ -1708,6 +1721,8 @@ static void walt_cfs_insert_mvp_task(struct walt_rq *wrq, struct walt_task_struc
 
 	list_add(&wts->mvp_list, pos->prev);
 	wrq->num_mvp_tasks++;
+	if (wts->mvp_prio == WALT_TASK_BOOST_MVP)
+		wrq->num_on_max_tasks++;
 }
 
 void walt_cfs_deactivate_mvp_task(struct rq *rq, struct task_struct *p)
@@ -1715,6 +1730,8 @@ void walt_cfs_deactivate_mvp_task(struct rq *rq, struct task_struct *p)
 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
 	struct walt_task_struct *wts = (struct walt_task_struct *)android_task_vendor_data(p);
 
+	if (wts->mvp_prio == WALT_TASK_BOOST_MVP)
+		wrq->num_on_max_tasks--;
 	list_del_init(&wts->mvp_list);
 	wts->mvp_prio = WALT_NOT_MVP;
 	wrq->num_mvp_tasks--;
@@ -1799,6 +1816,8 @@ static void walt_cfs_account_mvp_runtime(struct rq *rq, struct task_struct *curr
 	/* slice expired. re-queue the task */
 	list_del(&wts->mvp_list);
 	wrq->num_mvp_tasks--;
+	if (wts->mvp_prio == WALT_TASK_BOOST_MVP)
+		wrq->num_on_max_tasks--;
 	walt_cfs_insert_mvp_task(wrq, wts, false);
 }
 

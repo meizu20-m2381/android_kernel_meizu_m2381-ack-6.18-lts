@@ -67,6 +67,8 @@ int stop_walt_lb_active_migration(void *data)
 	if (task_on_rq_queued(push_task) &&
 			READ_ONCE(push_task->__state) == TASK_RUNNING &&
 			task_cpu(push_task) == busiest_cpu &&
+			!is_migration_disabled(push_task) &&
+			!push_task->se.sched_delayed &&
 			cpu_active(target_cpu) &&
 			cpumask_test_cpu(target_cpu, push_task->cpus_ptr)) {
 		walt_detach_task(push_task, busiest_rq, target_rq);
@@ -971,7 +973,8 @@ static void walt_newidle_balance(struct rq *this_rq,
 			int pcpu = cpumask_first(&sched_cluster[num_sched_clusters - 1]->cpus);
 			unsigned int prun = READ_ONCE(cpu_rq(pcpu)->cfs.h_nr_runnable);
 
-			prime_queued = (prun >= 2);
+			prime_queued = (prun >= 2 &&
+					prun > READ_ONCE(per_cpu(walt_rq, pcpu).num_on_max_tasks));
 		}
 
 		if (!force_overload && !READ_ONCE(this_rq->rd->overloaded) && !prime_queued)
@@ -1182,7 +1185,7 @@ static void walt_nohz_balancer_kick(void *unused, struct rq *rq,
 	 */
 	if ((rq->nr_running >= 2 && cpu_overutilized(rq->cpu)) ||
 	    (is_max_possible_cluster_cpu(rq->cpu) && rq->cfs.h_nr_runnable >= 2 &&
-	     rq->cfs.h_nr_runnable > READ_ONCE(per_cpu(walt_rq, rq->cpu).num_mvp_tasks))) {
+	     rq->cfs.h_nr_runnable > READ_ONCE(per_cpu(walt_rq, rq->cpu).num_on_max_tasks))) {
 		*flags = NOHZ_KICK_MASK;
 		trace_walt_nohz_balance_kick(rq);
 	}
@@ -1474,13 +1477,15 @@ static void walt_prime_mvp_reclaim_irq_work_fn(struct irq_work *work)
 	if (!p || p == src_rq->idle || !walt_fair_task(p) ||
 	    READ_ONCE(p->__state) != TASK_RUNNING ||
 	    p->nr_cpus_allowed == 1 ||
+	    is_migration_disabled(p) || p->se.sched_delayed ||
 	    !cpumask_test_cpu(dst_cpu, p->cpus_ptr) ||
 	    src_rq->active_balance ||
 	    is_reserved(dst_cpu) || cpu_halted(dst_cpu))
 		goto unlock;
 
 	wts = (struct walt_task_struct *)android_task_vendor_data(p);
-	if (READ_ONCE(wts->mvp_prio) < WALT_TASK_BOOST_MVP)
+	if (per_task_boost(p) < TASK_BOOST_ON_MAX ||
+	    READ_ONCE(wts->mvp_prio) < WALT_TASK_BOOST_MVP)
 		goto unlock;
 
 	if (task_current_donor(src_rq, p) ^ task_current(src_rq, p))
@@ -1499,10 +1504,18 @@ static void walt_prime_mvp_reclaim_irq_work_fn(struct irq_work *work)
 	ret = stop_one_cpu_nowait(src_cpu,
 			stop_walt_lb_active_migration, src_rq,
 			&src_rq->active_balance_work);
-	if (!ret)
+	if (!ret) {
+		raw_spin_lock_irqsave(&src_rq->__lock, flags);
+		if (src_wrq->push_task == p) {
+			src_rq->active_balance = 0;
+			src_wrq->push_task = NULL;
+		}
+		raw_spin_unlock_irqrestore(&src_rq->__lock, flags);
 		clear_reserved(dst_cpu);
-	else
+		put_task_struct(p);
+	} else {
 		wake_up_if_idle(dst_cpu);
+	}
 	return;
 
 unlock:
@@ -1525,6 +1538,7 @@ void walt_prime_mvp_reclaim_on_schedule(struct task_struct *prev,
 
 	if (!is_max_possible_cluster_cpu(cpu)) {
 		if (walt_fair_task(next) &&
+		    per_task_boost(next) >= TASK_BOOST_ON_MAX &&
 		    READ_ONCE(next_wts->mvp_prio) >= WALT_TASK_BOOST_MVP) {
 			WRITE_ONCE(prime_displaced_mvp_ts, walt_sched_clock());
 			atomic_set_release(&prime_displaced_mvp_cpu, cpu);
@@ -1535,6 +1549,7 @@ void walt_prime_mvp_reclaim_on_schedule(struct task_struct *prev,
 	}
 
 	if (walt_fair_task(next) &&
+	    per_task_boost(next) >= TASK_BOOST_ON_MAX &&
 	    READ_ONCE(next_wts->mvp_prio) >= WALT_TASK_BOOST_MVP) {
 		if (unlikely(atomic_read(&prime_displaced_mvp_cpu) != -1))
 			atomic_set(&prime_displaced_mvp_cpu, -1);

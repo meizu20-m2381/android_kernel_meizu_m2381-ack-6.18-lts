@@ -286,6 +286,7 @@ struct walt_rq {
 	/* MVP */
 	struct list_head	mvp_tasks;
 	int                     num_mvp_tasks;
+	int                     num_on_max_tasks;
 	u64			mvp_arrival_time; /* ts when 1st mvp task selected on this cpu */
 	u64			mvp_throttle_time; /* ts when mvp were throttled */
 	bool			skip_mvp;
@@ -1142,6 +1143,22 @@ static inline int walt_mid_core_pref(struct task_struct *p, unsigned long task_u
 
 	heavy_thresh = task_in_related_thread_group(p) ? (dyn_heavy * 4 / 5) : dyn_heavy;
 	return (task_util_val >= heavy_thresh) ? 1 : -1;
+}
+
+static inline bool walt_mid_is_heavy_task(struct task_struct *p, unsigned long task_util_val)
+{
+	unsigned int cap = READ_ONCE(sysctl_sched_mid_prefer_util);
+	unsigned int dyn_heavy, heavy_thresh;
+
+	if (!cap)
+		return false;
+
+	dyn_heavy = READ_ONCE(walt_mid_top2_ema);
+	if (!dyn_heavy || dyn_heavy > cap)
+		dyn_heavy = cap;
+
+	heavy_thresh = task_in_related_thread_group(p) ? (dyn_heavy * 4 / 5) : dyn_heavy;
+	return task_util_val >= heavy_thresh;
 }
 
 bool walt_halt_check_last(int cpu);

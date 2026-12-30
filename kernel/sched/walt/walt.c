@@ -1242,6 +1242,8 @@ static inline bool is_new_task(struct task_struct *p)
 }
 static inline int run_walt_irq_work_rollover(u64 old_window_start, struct rq *rq);
 
+static void note_task_waking(struct task_struct *p, u64 wallclock);
+
 static void migrate_busy_time_subtraction(struct task_struct *p, int new_cpu)
 {
 	struct rq *src_rq = task_rq(p);
@@ -1312,6 +1314,15 @@ static void migrate_busy_time_subtraction(struct task_struct *p, int new_cpu)
 		wts->enqueue_after_migration = 1; /* 1 is within cluster */
 
 	wallclock = walt_sched_clock();
+	if (unlikely(wts->pending_wake_ravg)) {
+		wts->pending_wake_ravg = 0;
+		if (!(wts->yield_state & YIELD_INDUCED_SLEEP))
+			wts->yield_state = 0;
+		else
+			wts->yield_state &= YIELD_CNT_MASK;
+		walt_update_task_ravg(p, task_rq(p), TASK_WAKE, wallclock, 0);
+		note_task_waking(p, wallclock);
+	}
 	walt_update_task_ravg(p, task_rq(p), TASK_MIGRATE, wallclock, 0);
 
 	/*
@@ -1956,7 +1967,8 @@ static void rollover_cpu_window(struct rq *rq, bool full_window)
 		wrq->mid_curr_max_util = 0;
 	}
 
-	if (cpu_of(rq) == 1) {
+	if (wrq->cluster && wrq->cluster->id == 1 &&
+	    cpu_of(rq) == cpumask_last(&wrq->cluster->cpus)) {
 		unsigned int max1 = 0, max2 = 0, max3 = 0, cut, ema;
 		int c;
 
@@ -5416,6 +5428,7 @@ static void walt_sched_init_rq(struct rq *rq)
 	wrq->notif_pending = false;
 
 	wrq->num_mvp_tasks = 0;
+	wrq->num_on_max_tasks = 0;
 	INIT_LIST_HEAD(&wrq->mvp_tasks);
 	wrq->mvp_arrival_time = 0;
 	wrq->mvp_throttle_time = 0;
@@ -5671,6 +5684,10 @@ static void android_rvh_enqueue_task(void *unused, struct rq *rq,
 	wallclock = walt_rq_clock(rq);
 	if (unlikely(wts->pending_wake_ravg)) {
 		wts->pending_wake_ravg = 0;
+		if (!(wts->yield_state & YIELD_INDUCED_SLEEP))
+			wts->yield_state = 0;
+		else
+			wts->yield_state &= YIELD_CNT_MASK;
 		walt_update_task_ravg(p, rq, TASK_WAKE, wallclock, 0);
 		note_task_waking(p, wallclock);
 	}
@@ -5872,11 +5889,6 @@ static void android_rvh_try_to_wake_up(void *unused, struct task_struct *p)
 	 * as frequent yielder.
 	 * i.e. task needs to qualify again as frequent yielder.
 	 */
-	if (!(wts->yield_state & YIELD_INDUCED_SLEEP))
-		wts->yield_state = 0;
-	else
-		wts->yield_state &= YIELD_CNT_MASK;
-
 	/*
 	 * Fast path for pinned single-CPU non-RTG tasks staying on their
 	 * current CPU: select_task_rq() skips EAS and won't consult demand,
@@ -5885,13 +5897,18 @@ static void android_rvh_try_to_wake_up(void *unused, struct task_struct *p)
 	 */
 	if (p->nr_cpus_allowed == 1 && !p->in_iowait &&
 	    !p->se.sched_delayed && !READ_ONCE(wts->grp) &&
-	    cpumask_first(p->cpus_ptr) == task_cpu(p)) {
+	    cpumask_first(p->cpus_ptr) == task_cpu(p) &&
+	    cpu_active(task_cpu(p)) && !cpu_halted(task_cpu(p))) {
 		wts->pending_wake_ravg = 1;
 		update_instruction_data(TRY_TO_WAKE_UP);
 		return;
 	}
 
 	rq_lock_irqsave(rq, &rf);
+	if (!(wts->yield_state & YIELD_INDUCED_SLEEP))
+		wts->yield_state = 0;
+	else
+		wts->yield_state &= YIELD_CNT_MASK;
 	old_load = task_load(p);
 	wallclock = walt_sched_clock();
 
