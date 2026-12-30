@@ -22,7 +22,7 @@ CFLAGS_mixkd_encode.o		+= -I$(src)/lz4kd
 ZSTD4K_CFLAGS := -O3 -std=gnu11 -I$(src)/zstd4k -include $(src)/zstd4k/zstd4k_port.h \
 	-DZSTD_TRACE=0 -DHUF_FORCE_DECOMPRESS_X1 -DZSTD4K_HUF_MAX_LOG=10 -DZSTD4K_STATIC_FSE=1 \
 	-Wno-macro-redefined -Wno-undef -Wno-missing-prototypes -Wno-unused-function \
-	-Wno-error=array-bounds -Wframe-larger-than=8192
+	-DZSTD_NO_UNUSED_FUNCTIONS -Wno-error=array-bounds -Wframe-larger-than=2048
 zram-$(CONFIG_ZRAM_BACKEND_ZSTD4K)	+= backend_zstd4k.o \
 	zstd4k/zstd4k_4k.o zstd4k/entropy_common.o zstd4k/error_private.o \
 	zstd4k/zstd_common.o zstd4k/fse_compress.o zstd4k/fse_decompress.o \

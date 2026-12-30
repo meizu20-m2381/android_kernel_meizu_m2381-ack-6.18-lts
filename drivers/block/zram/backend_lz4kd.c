@@ -9,10 +9,6 @@
 #include "lz4kd/linux/lz4kd.h"
 
 #define LZ4KD_BLOCK_MAX		4096u
-#define ZS_MIN_ALLOC_SIZE	32u
-#define ZS_SIZE_CLASS_DELTA	(PAGE_SIZE >> 8)
-#define ZS_MAX_PAGES_PER_ZSPAGE	4u
-#define ZS_HANDLE_SIZE		sizeof(unsigned long)
 
 struct lz4kd_ctx {
 	void *state;
@@ -22,41 +18,17 @@ static unsigned int lz4kd_out_limit;
 module_param(lz4kd_out_limit, uint, 0644);
 MODULE_PARM_DESC(lz4kd_out_limit, "lz4kd encoder output soft limit (0 = auto huge_class_size)");
 
-static unsigned int lz4kd_huge_class_size(void)
-{
-	const unsigned int classes =
-		DIV_ROUND_UP(PAGE_SIZE - ZS_MIN_ALLOC_SIZE, ZS_SIZE_CLASS_DELTA) + 1;
-	int i;
-
-	for (i = (int)classes - 1; i >= 0; i--) {
-		unsigned int size = ZS_MIN_ALLOC_SIZE + (unsigned int)i * ZS_SIZE_CLASS_DELTA;
-		unsigned int pps, best = 0, order = 1;
-
-		if (size > PAGE_SIZE)
-			size = PAGE_SIZE;
-		for (pps = 1; pps <= ZS_MAX_PAGES_PER_ZSPAGE; pps++) {
-			unsigned int zspage = pps * PAGE_SIZE;
-			unsigned int usedpc = (zspage - zspage % size) * 100 / zspage;
-			if (usedpc > best) {
-				best = usedpc;
-				order = pps;
-			}
-		}
-		if (order != 1 && (order * PAGE_SIZE / size) != 1)
-			return size - (ZS_HANDLE_SIZE - 1);
-	}
-	return PAGE_SIZE * 3 / 4;
-}
-
-static unsigned int g_lz4kd_out_limit __read_mostly;
-
 static inline unsigned int lz4kd_limit_get(void)
 {
 	unsigned int l = READ_ONCE(lz4kd_out_limit);
+	size_t huge;
 
 	if (unlikely(l))
 		return min(l, LZ4KD_BLOCK_MAX);
-	return g_lz4kd_out_limit;
+	huge = zram_huge_class_size();
+	if (likely(huge))
+		return min_t(unsigned int, huge, LZ4KD_BLOCK_MAX);
+	return PAGE_SIZE * 3 / 4;
 }
 
 static void lz4kd_release_params(struct zcomp_params *params)
@@ -65,8 +37,8 @@ static void lz4kd_release_params(struct zcomp_params *params)
 
 static int lz4kd_setup_params(struct zcomp_params *params)
 {
-	if (!g_lz4kd_out_limit)
-		g_lz4kd_out_limit = min(lz4kd_huge_class_size(), LZ4KD_BLOCK_MAX);
+	if (params->dict_sz)
+		return -EOPNOTSUPP;
 	return 0;
 }
 

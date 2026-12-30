@@ -92,22 +92,19 @@ static void out_repeat_overlap(
 	const uint8_t *out_from,
 	const uint8_t *const out_copy_end)
 {
-	enum {
-		COPY_MIN = R_COPY_MIN >> 1,
-		OFFSET_LIMIT = COPY_MIN >> 1
-	};
-	m_copy(out_at, out_from, COPY_MIN);
-/* (1 < offset < R_COPY_MIN/2) && out_copy_end + R_COPY_SAFE_2X  <= out_end */
-	out_at += offset;
-	if (offset <= OFFSET_LIMIT)
-		offset <<= 1;
-	do {
-		m_copy(out_at, out_from, COPY_MIN);
-		out_at += offset;
-		if (offset <= OFFSET_LIMIT)
-			offset <<= 1;
-	} while (out_at - out_from < R_COPY_MIN);
-	while_lt_copy_2x_as_x2(out_at, out_from, out_copy_end, R_COPY_MIN);
+	/* Seed one non-overlapping period, then double until >= R_COPY_MIN. */
+	uint_fast32_t chunk = offset;
+
+	m_copy(out_at, out_from, chunk);
+	while (chunk < R_COPY_MIN) {
+		m_copy(out_at + chunk, out_at, chunk);
+		chunk <<= 1;
+	}
+	out_at += chunk;
+	while (out_at < out_copy_end) {
+		m_copy(out_at, out_at - chunk, R_COPY_MIN);
+		out_at += R_COPY_MIN;
+	}
 }
 
 static bool out_repeat_slow(
@@ -177,9 +174,12 @@ static int decode(
 					       R_COPY_MIN);
 		} else if (likely(offset >= (R_COPY_MIN >> 1) &&
 				  out_copy_end <= out_safe_end)) {
-			m_copy(out_at, out_from, R_COPY_MIN);
+			m_copy(out_at, out_from, offset);
 			out_at += offset;
-			while_lt_copy_x(out_at, out_from, out_copy_end, R_COPY_MIN);
+			while (out_at < out_copy_end) {
+				m_copy(out_at, out_at - offset, offset);
+				out_at += offset;
+			}
 		} else if (likely(offset > 0)) {
 			if (!out_repeat_slow(r_bytes_max, offset, out_at, out_from,
 			     out_copy_end, out_end))

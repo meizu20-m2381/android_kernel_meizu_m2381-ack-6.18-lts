@@ -4675,6 +4675,13 @@ retry:
 				ret = -EINVAL;
 				goto out;
 			}
+			if ((pblock - SM_I(sbi)->main_blkaddr) % blks_per_sec ||
+			    nr_pblocks % blks_per_sec ||
+			    f2fs_is_sequential_zone_area(sbi, pblock)) {
+				f2fs_err(sbi, "Pinned backing file extent is not section-aligned");
+				ret = -EINVAL;
+				goto out;
+			}
 			/* This file is already allocated in the pinned area. */
 			last_extent = true;
 		}

@@ -173,6 +173,7 @@ struct zram {
 	unsigned long wb_cache_bytes;
 	unsigned long bd_pack_next;
 	unsigned long bd_defrag_cursor;
+	atomic_t bd_defrag_in_progress;
 	struct delayed_work wb_defrag_work;
 	u32 wb_batch_size;
 	u64 bd_wb_limit;

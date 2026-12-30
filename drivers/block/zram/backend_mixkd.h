@@ -5,6 +5,5 @@
 #include "zcomp.h"
 
 extern const struct zcomp_ops backend_mixkd;
-size_t zram_huge_class_size(void);
 
 #endif

@@ -28,6 +28,8 @@ static void zstd4k_release_params(struct zcomp_params *params)
 
 static int zstd4k_setup_params(struct zcomp_params *params)
 {
+	if (params->dict_sz)
+		return -EOPNOTSUPP;
 	return 0;
 }
 
