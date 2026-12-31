@@ -44,6 +44,7 @@
 #define HINT_STALE_NS		(50ULL * NSEC_PER_MSEC)
 #define FALLBACK_BUSY_TH_PCT	60U
 #define APC1_STEP_STRIDE	2
+#define BW_EMA_TAU_MS		16U
 
 /* Cluster representative CPUs on SM8550: 0-2 little, 3-6 mid, 7 big */
 static const int cluster_cpus[NUM_CLUSTERS] = { 0, 3, 7 };
@@ -171,6 +172,7 @@ struct burst_cap_state {
 	struct cluster_qos cl[NUM_CLUSTERS];
 	struct thermal_zone_device *tz_core[NUM_CPUS - 1];
 	struct thermal_zone_device *tz_c7[3];
+	u8 scout_idx;
 
 	struct kthread_worker *worker;
 	struct kthread_work poll_work;
@@ -200,6 +202,7 @@ struct burst_cap_state {
 	/* Feedforward EMA & mode state */
 	u32 ema_bw;
 	bool ema_inited;
+	u64 last_bw_ts_ns;
 	enum ff_mode mode;
 
 	/* Active cap levels */
@@ -579,12 +582,24 @@ static void sample_feedforward_locked(u64 now_ns)
 
 	bw_mbps = max(ddr_mbps, llcc_mbps);
 
-	/* Lightweight integer EMA (tau ~16ms at 4ms poll) to avoid chatter */
-	if (!bcap.ema_inited) {
-		bcap.ema_bw = bw_mbps;
-		bcap.ema_inited = true;
-	} else {
-		bcap.ema_bw = (3U * bcap.ema_bw + bw_mbps) >> 2;
+	/* Time-constant-adaptive integer EMA (tau=16ms) across 4ms/40ms/idle */
+	{
+		u64 dt_ms = 0;
+
+		if (bcap.ema_inited && now_ns > bcap.last_bw_ts_ns)
+			dt_ms = div_u64(now_ns - bcap.last_bw_ts_ns, NSEC_PER_MSEC);
+
+		if (!bcap.ema_inited || dt_ms >= BW_EMA_TAU_MS) {
+			bcap.ema_bw = bw_mbps;
+			bcap.ema_inited = true;
+		} else if (dt_ms > 0) {
+			s64 diff = (s64)bw_mbps - (s64)bcap.ema_bw;
+
+			bcap.ema_bw = (u32)((s64)bcap.ema_bw +
+					    div_s64(diff * (s64)dt_ms,
+						    (s64)BW_EMA_TAU_MS));
+		}
+		bcap.last_bw_ts_ns = now_ns;
 	}
 
 	/* Two-state workload classification with 15% exit hysteresis on stream BW */
@@ -718,7 +733,7 @@ static void poll_work_fn(struct kthread_work *work)
 	unsigned int eff_delay_ms, eff_recover_ms;
 	int new_apc1 = 0, new_lit;
 	int prev_apc1, prev_lit;
-	bool need_fast = false;
+	bool was_fast, need_fast = false;
 	u64 now_ns;
 	int i;
 
@@ -736,27 +751,33 @@ static void poll_work_fn(struct kthread_work *work)
 	sample_feedforward_locked(now_ns);
 
 	/*
-	 * Cold idle single-sensor scout fast path: feedforward still runs every
-	 * tick so sudden load bursts immediately fall through to full 10-zone
-	 * sampling. When truly cold, uncapped, and idle (FF_MODE_NORM, <=1 active
-	 * mid/big core), reading one representative Prime TSENS avoids 9 extra
-	 * mutex + MMIO thermal_zone_get_temp() calls per cold poll.
+	 * Cold idle round-robin scout fast path (read-only gatekeeper):
+	 * feedforward still runs every tick so sudden load bursts immediately
+	 * fall through to full 10-zone sampling. When truly cold, uncapped, and
+	 * idle (FF_MODE_NORM, <=1 active mid/big core), rotating through all 10
+	 * CPU TSENS zones (1 read per cold poll) avoids 9 extra mutex + MMIO
+	 * thermal_zone_get_temp() calls without polluting sub_ema_mc or
+	 * last_core_mc[]; on exit, dt_ms-adaptive EMA snaps cleanly to trim7.
 	 */
 	if (!READ_ONCE(bcap.fast_mode) && bcap.last_zone < 0 &&
 	    bcap.level_apc1 == 0 && bcap.level_little == 0 &&
-	    bcap.sub_ema_inited && bcap.sub_ema_mc < zone_sub_mc[0] - 10000 &&
+	    bcap.sub_ema_inited &&
+	    bcap.sub_ema_mc < min(zone_sub_mc[0], lit_l2_on_mc) - 10000 &&
 	    bcap.mode == FF_MODE_NORM && bcap.last_active_cnt <= 1) {
+		const unsigned int nr_core_tz = ARRAY_SIZE(bcap.tz_core);
+		const unsigned int nr_scout_tz = nr_core_tz + ARRAY_SIZE(bcap.tz_c7);
+		u8 idx = bcap.scout_idx;
+		struct thermal_zone_device *tz;
 		int scout_mc;
 		int scout_lim = min(zone_sub_mc[0], lit_l2_on_mc) - 10000;
 
-		if (!thermal_zone_get_temp(bcap.tz_c7[0], &scout_mc) &&
-		    valid_temp_mc(scout_mc) && scout_mc < scout_lim) {
-			sub_ema_mc = update_sub_ema_locked(scout_mc, now_ns);
-			if (sub_ema_mc < scout_lim) {
-				bcap.last_core_mc[7] = scout_mc;
-				goto rearm;
-			}
-		}
+		bcap.scout_idx = (idx + 1) % nr_scout_tz;
+		tz = (idx < nr_core_tz) ? bcap.tz_core[idx] :
+					  bcap.tz_c7[idx - nr_core_tz];
+
+		if (!thermal_zone_get_temp(tz, &scout_mc) &&
+		    valid_temp_mc(scout_mc) && scout_mc < scout_lim)
+			goto rearm;
 	}
 
 	if (!sample_temperatures_locked(core_mc, &trim7_mc, &raw_sub_mc)) {
@@ -782,6 +803,8 @@ static void poll_work_fn(struct kthread_work *work)
 	if (ff_active && zone >= 0 && bcap.last_active_cnt >= 3 &&
 	    bcap.mode == FF_MODE_STREAM)
 		eff_delay_ms = (zone >= 1) ? 0U : (zcfg.delay_ms / 2U);
+
+	was_fast = READ_ONCE(bcap.fast_mode);
 
 	/* Per-core voting on APC1 (c3..c7) */
 	for (i = 3; i < NUM_CPUS; i++) {
@@ -837,7 +860,7 @@ static void poll_work_fn(struct kthread_work *work)
 
 		if (v > new_apc1)
 			new_apc1 = v;
-		if (core_mc[i] >= eff_trip - 6000 || v > 0)
+		if (core_mc[i] >= eff_trip - (was_fast ? 9000 : 6000) || v > 0)
 			need_fast = true;
 	}
 
@@ -861,9 +884,9 @@ static void poll_work_fn(struct kthread_work *work)
 		log_step_locked(prev_apc1, prev_lit);
 
 	{
-		bool was_fast = READ_ONCE(bcap.fast_mode);
+		int sub_fast_margin = was_fast ? 6000 : 4000;
 
-		if (zone >= 0 || sub_ema_mc >= zone_sub_mc[0] - 4000 ||
+		if (zone >= 0 || sub_ema_mc >= zone_sub_mc[0] - sub_fast_margin ||
 		    new_apc1 > 0 || new_lit > 0)
 			need_fast = true;
 		WRITE_ONCE(bcap.fast_mode, need_fast);
