@@ -588,6 +588,7 @@ extern void walt_prime_mvp_reclaim_on_schedule(struct task_struct *prev,
 					       struct rq *rq);
 extern unsigned int sysctl_sched_rt_idle_prev_margin;
 extern unsigned int sysctl_sched_mid_prefer_util;
+extern unsigned int sysctl_sched_downmigrate_debounce_windows;
 extern unsigned int sysctl_sched_mid_busy_bias;
 extern unsigned int sysctl_sched_mid_prev_cold_us;
 extern unsigned int walt_mid_top2_ema;
@@ -1140,7 +1141,7 @@ static inline int walt_mid_core_pref(struct task_struct *p, unsigned long task_u
 		return 0;
 
 	dyn_heavy = READ_ONCE(walt_mid_top2_ema);
-	if (dyn_heavy > cap)
+	if (!dyn_heavy || dyn_heavy > cap)
 		dyn_heavy = cap;
 
 	heavy_thresh = task_in_related_thread_group(p) ? (dyn_heavy * 4 / 5) : dyn_heavy;
@@ -1297,6 +1298,41 @@ static inline bool task_fits_capacity(struct task_struct *p,
 	u32 dw;
 
 	fits = __task_fits_capacity(p, dst_cpu, cap_orig);
+
+	/*
+	 * Cross-cluster downmigrate debounce: require util to remain below the
+	 * downmigrate threshold for sysctl_sched_downmigrate_debounce_windows
+	 * WALT windows before permitting migration to a lower-capacity cluster.
+	 */
+	if (check_for_higher_capacity(task_cpu(p), dst_cpu)) {
+		unsigned int db_win = READ_ONCE(sysctl_sched_downmigrate_debounce_windows);
+		int src_cpu = task_cpu(p);
+		int src_id = cpu_cluster(src_cpu)->id;
+
+		if (db_win && cpumask_test_cpu(src_cpu, p->cpus_ptr) &&
+		    cpu_active(src_cpu) && !cpu_halted(src_cpu)) {
+			if (!fits) {
+				if (cluster->id + 1 == src_id && wts->downmigrate_ts)
+					wts->downmigrate_ts = 0;
+			} else {
+				u64 db_ns = (u64)db_win * READ_ONCE(sched_ravg_window);
+				u64 wnow = walt_sched_clock();
+
+				if (!wts->downmigrate_ts) {
+					/* Long sleep (>= debounce) bypasses hold */
+					if (!(wts->last_sleep_ts &&
+					      wts->last_wake_ts >= wts->last_sleep_ts &&
+					      (wts->last_wake_ts - wts->last_sleep_ts) >= db_ns)) {
+						wts->downmigrate_ts = wnow;
+						return false;
+					}
+				} else if (wnow < wts->downmigrate_ts ||
+					   (wnow - wts->downmigrate_ts) < db_ns) {
+					return false;
+				}
+			}
+		}
+	}
 
 	/*
 	 * Two-tier delay window based on throttle depth:

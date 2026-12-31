@@ -94,6 +94,7 @@ unsigned int sysctl_sched_sync_handoff_us = 50;
 unsigned int sysctl_sched_prime_mvp_reclaim_us = 2000;
 unsigned int sysctl_sched_rt_idle_prev_margin = 64;
 unsigned int sysctl_sched_mid_prefer_util = 160;
+unsigned int sysctl_sched_downmigrate_debounce_windows = 2;
 unsigned int sysctl_sched_mid_busy_bias = 128;
 unsigned int sysctl_sched_mid_prev_cold_us = 200;
 unsigned int sysctl_panic_on_walt_bug;
@@ -2073,6 +2074,15 @@ static struct ctl_table walt_table[] = {
 		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= &one_thousand,
+	},
+	{
+		.procname	= "sched_downmigrate_debounce_windows",
+		.data		= &sysctl_sched_downmigrate_debounce_windows,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= &five,
 	},
 	{
 		.procname	= "sched_mid_busy_bias",

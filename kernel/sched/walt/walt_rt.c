@@ -122,8 +122,7 @@ static void walt_rt_energy_aware_wake_cpu(struct task_struct *task, struct cpuma
 	if (soc_feat(SOC_ENABLE_SILVER_RT_SPREAD_BIT) && order_index == 0)
 		end_index = 1;
 
-	bool rt_prefer_a710 = READ_ONCE(sysctl_sched_mid_prefer_util) &&
-		!walt_mid_is_heavy_task(task, task_util(task));
+	int rt_mid_pref = walt_mid_core_pref(task, task_util(task));
 
 	for (cluster = 0; cluster < num_sched_clusters; cluster++) {
 		bool prev_idle_ok = false;
@@ -167,16 +166,22 @@ static void walt_rt_energy_aware_wake_cpu(struct task_struct *task, struct cpuma
 			if (lt && !best_cpu_lt)
 				continue;
 
-			if (rt_prefer_a710 && *best_cpu != -1 &&
+			if (rt_mid_pref && *best_cpu != -1 &&
 			    !(best_cpu_lt ^ lt) &&
 			    cpu_cluster(cpu)->id == 1 &&
 			    available_idle_cpu(cpu) &&
 			    available_idle_cpu(*best_cpu)) {
-				if (is_mid_a710_cpu(*best_cpu) && is_mid_a715_cpu(cpu))
+				bool cur_pref = (rt_mid_pref > 0) ?
+					is_mid_a715_cpu(cpu) : is_mid_a710_cpu(cpu);
+				bool best_pref = (rt_mid_pref > 0) ?
+					is_mid_a715_cpu(*best_cpu) : is_mid_a710_cpu(*best_cpu);
+
+				if (best_pref && !cur_pref)
 					continue;
-				if (is_mid_a715_cpu(*best_cpu) && is_mid_a710_cpu(cpu)) {
+				if (!best_pref && cur_pref) {
 					cpu_idle_exit_latency = walt_get_idle_exit_latency(cpu_rq(cpu));
-					if (cpu_idle_exit_latency <= best_idle_exit_latency) {
+					if (rt_mid_pref > 0 ||
+					    cpu_idle_exit_latency <= best_idle_exit_latency) {
 						util_cum = cpu_util_cum(cpu);
 						goto select_rt_cpu;
 					}

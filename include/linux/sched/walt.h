@@ -182,6 +182,7 @@ struct walt_task_struct {
 	 *              when misfit was first detected under smart_freq limiting.
 	 */
 	u64				sf_misfit_time;
+	u64				downmigrate_ts;
 
 	/* Adaptive sync handoff learner (RTG hot tasks) */
 	u64				sync_wake_ts;

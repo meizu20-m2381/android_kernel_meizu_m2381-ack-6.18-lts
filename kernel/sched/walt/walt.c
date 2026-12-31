@@ -5565,9 +5565,10 @@ static void android_rvh_set_task_cpu(void *unused, struct task_struct *p, unsign
 	 * The pending state was for the previous cluster and is no longer
 	 * meaningful; task_fits_capacity() will re-arm the timer if needed.
 	 */
-	if (wts->sf_misfit_time &&
-	    !same_cluster(task_cpu(p), new_cpu))
+	if (!same_cluster(task_cpu(p), new_cpu)) {
 		wts->sf_misfit_time = 0;
+		wts->downmigrate_ts = 0;
+	}
 
 	migrate_busy_time_subtraction(p, (int) new_cpu);
 
