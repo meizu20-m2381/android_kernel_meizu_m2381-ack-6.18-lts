@@ -93,7 +93,7 @@ unsigned int sysctl_sched_sync_hint_enable;
 unsigned int sysctl_sched_sync_handoff_us = 50;
 unsigned int sysctl_sched_prime_mvp_reclaim_us = 2000;
 unsigned int sysctl_sched_rt_idle_prev_margin = 64;
-unsigned int sysctl_sched_mid_prefer_util = 140;
+unsigned int sysctl_sched_mid_prefer_util = 160;
 unsigned int sysctl_sched_mid_busy_bias = 128;
 unsigned int sysctl_sched_mid_prev_cold_us = 200;
 unsigned int sysctl_panic_on_walt_bug;

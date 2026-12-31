@@ -19,10 +19,7 @@ static void create_freq_to_cost_pd(struct em_perf_domain *pd)
 	struct walt_sched_cluster *cluster = cpu_cluster(cpu);
 	struct em_perf_table *em_table = rcu_dereference(pd->em_table);
 	struct em_perf_state *ps;
-	bool size_mismatch;
-
-	if (pd->nr_perf_states > soc_cluster_freq_table_size[cluster->id])
-		size_mismatch = true;
+	bool size_mismatch = (pd->nr_perf_states != soc_cluster_freq_table_size[cluster->id]);
 
 	for (int i = 0; i < pd->nr_perf_states; i++) {
 		ps = &em_table->state[i];
@@ -820,8 +817,12 @@ static inline unsigned long get_util_to_cost(int cpu, unsigned long util)
 		return 0;
 
 	em_table =  rcu_dereference(pd->em_table);
-	freq = mult_frac(cluster->max_possible_freq, util, 1024);
-	freq = freq + (freq >> 2);
+	{
+		unsigned long scale_cpu = arch_scale_cpu_capacity(cpu) ?: 1024;
+
+		freq = mult_frac(cluster->max_possible_freq, util, scale_cpu);
+		freq = freq + (freq >> 2);
+	}
 
 	for (int i = 0; i < pd->nr_perf_states; i++) {
 		ps = &em_table->state[i];
@@ -1137,8 +1138,11 @@ walt_compute_energy_coupled(struct task_struct *p, int dst_cpu,
 		if (j < 0 || !pd_sum_util[i] || !pd_sum_util[j])
 			continue;
 
+		unsigned long scale_cpu = arch_scale_cpu_capacity(ctx->first_cpu[i]) ?: 1024;
+		unsigned long peer_scale_cpu = arch_scale_cpu_capacity(ctx->first_cpu[j]) ?: 1024;
+
 		cluster = cpu_cluster(ctx->first_cpu[i]);
-		pred_freq = ((u64)cluster->max_possible_freq * pd_base_util[i]) >> 10;
+		pred_freq = mult_frac(cluster->max_possible_freq, pd_base_util[i], scale_cpu);
 		pred_freq += pred_freq >> 2;
 
 		peer_min_freq = cpufreq_cpu_predict_peer_freq(ctx->first_cpu[i],
@@ -1150,7 +1154,7 @@ walt_compute_energy_coupled(struct task_struct *p, int dst_cpu,
 		if (!peer_cluster->max_possible_freq)
 			continue;
 
-		coupled_util = DIV_ROUND_UP_ULL((u64)peer_min_freq * 4096,
+		coupled_util = DIV_ROUND_UP_ULL((u64)peer_min_freq * peer_scale_cpu * 4,
 						(u64)peer_cluster->max_possible_freq * 5);
 		if (coupled_util >= 1024)
 			coupled_util = 1023;

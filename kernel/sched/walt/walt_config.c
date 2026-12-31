@@ -507,6 +507,29 @@ void early_walt_config(void)
 		soc_cluster_freq_table[1][29] = 8680;
 		soc_cluster_freq_table[1][30] = 9099;
 		soc_cluster_freq_table[1][31] = 9502;
+	} else if (!strcmp(name, "KALAMA")) {
+		/* SM8550-AB measured P(f)=a*f+b*f^p calibrated cost (uW/cap) */
+		static const unsigned int kalama_c0[16] = {
+			745, 746, 751, 757, 767, 781, 801, 822,
+			855, 898, 951, 1003, 1079, 1170, 1276, 1401
+		};
+		static const unsigned int kalama_c1[20] = {
+			799, 811, 828, 849, 871, 902, 939, 982,
+			1032, 1098, 1162, 1247, 1342, 1448, 1565, 1694,
+			1836, 1990, 2132, 2258
+		};
+		static const unsigned int kalama_c2[21] = {
+			1249, 1268, 1295, 1331, 1377, 1425, 1481, 1547,
+			1623, 1710, 1826, 1957, 2084, 2249, 2405, 2606,
+			2795, 3035, 3258, 3499, 4034
+		};
+
+		soc_cluster_freq_table_size[0] = ARRAY_SIZE(kalama_c0);
+		soc_cluster_freq_table_size[1] = ARRAY_SIZE(kalama_c1);
+		soc_cluster_freq_table_size[2] = ARRAY_SIZE(kalama_c2);
+		memcpy(soc_cluster_freq_table[0], kalama_c0, sizeof(kalama_c0));
+		memcpy(soc_cluster_freq_table[1], kalama_c1, sizeof(kalama_c1));
+		memcpy(soc_cluster_freq_table[2], kalama_c2, sizeof(kalama_c2));
 	}
 
 }
